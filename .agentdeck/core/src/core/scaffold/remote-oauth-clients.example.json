@@ -1,0 +1,28 @@
+{
+  "clients": [
+    {
+      "clientId": "web-client-main",
+      "clientSecretHash": "scrypt:<run: deck remote-oauth add-client>",
+      "agentId": "remote-web:main",
+      "scopes": ["readonly", "review"],
+      "redirectUris": [
+        "https://oauth-redirect.example.com/r/*",
+        "https://oauth-redirect.example.com/a/*",
+        "https://oauth-redirect-sandbox.example.com/r/*",
+        "https://oauth-redirect-sandbox.example.com/a/*"
+      ]
+    },
+    {
+      "clientId": "web-client-alt",
+      "clientSecretHash": "scrypt:<run: deck remote-oauth add-client>",
+      "agentId": "remote-web:alt",
+      "scopes": ["readonly", "review", "orchestrate"],
+      "redirectUris": [
+        "https://oauth-redirect.example.com/r/*",
+        "https://oauth-redirect.example.com/a/*",
+        "https://oauth-redirect-sandbox.example.com/r/*",
+        "https://oauth-redirect-sandbox.example.com/a/*"
+      ]
+    }
+  ]
+}

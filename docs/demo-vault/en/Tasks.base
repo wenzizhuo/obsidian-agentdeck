@@ -1,0 +1,98 @@
+filters:
+  and:
+    - file.ext == "md"
+    - file.inFolder("Projects") || file.inFolder("Inbox")
+    - file.hasProperty("status")
+    - or:
+        - file.path.endsWith("/Summary.md")
+        - and:
+            - file.hasProperty("task_id")
+            - '!list(note.cssclasses).contains("ad-transcript")'
+            - (file.inFolder("Inbox") && file.path.split("/").length == 2) || (file.inFolder("Projects") && file.path.split("/").length == 3)
+formulas:
+  code_col: if(note.code, note.code, "—")
+  task: file.asLink(if(note.title, note.title, file.basename))
+  project_group: if(note.project, note.project, "Inbox")
+  project_group_sorted: if(note.project, "1. " + note.project, "2. Inbox")
+  alert: '["blocked", "failed", "orphaned", "needs_reassignment"].contains(note.status) || note.review_status == "failed"'
+  active_rank: if(["blocked", "failed", "orphaned", "needs_reassignment", "in_progress", "running", "completed", "open", "queued", "async", "deferred", "paused"].contains(note.status), 0, 1)
+  updated_at: if(note.updated_at.isType("date"), note.updated_at, if(note.updated_at, date(note.updated_at), null))
+  status_badge: if(formula.alert, "▲ Blocked", if(["in_progress", "running"].contains(note.status), "● In Progress", if(note.status == "completed", "✓ Awaiting Review", if(["open", "queued"].contains(note.status), "○ Open", if(note.status == "async", "⟳ Running Externally", if(["deferred", "paused"].contains(note.status), "⏸ Deferred", if(note.status == "closed", "✔ Closed", if(note.status == "cancelled", "✕ Cancelled", if(note.status, note.status, "—")))))))))
+  review_badge: if(note.review_status == "pending", "Pending", if(note.review_status == "passed", "Passed", if(note.review_status == "failed", "Failed", if(note.review_status, note.review_status, "—"))))
+  needs_human: formula.alert || note.staged_commands_count > 0 || note.has_pending_commands == true || (note.status == "completed" && note.review_status == "pending") || note.handoff_pending == true
+  current_urgency: if(formula.alert, 1, if(["in_progress", "running"].contains(note.status), 2, if(note.status == "completed", 3, if(["open", "queued"].contains(note.status), 4, if(note.status == "async", 5, 6)))))
+  current_badge: formula.status_badge
+  time_bucket: if(formula.updated_at >= now() - "1d", "1. Last 24h", if(formula.updated_at >= now() - "3d", "2. Last 3d", "3. Last 7d"))
+properties:
+  formula.code_col:
+    displayName: Code
+  formula.task:
+    displayName: Task
+  formula.project_group:
+    displayName: Project
+  formula.project_group_sorted:
+    displayName: Project
+  formula.current_badge:
+    displayName: Status
+  formula.status_badge:
+    displayName: Status
+  formula.review_badge:
+    displayName: Review
+  formula.time_bucket:
+    displayName: Period
+  formula.updated_at:
+    displayName: Updated
+views:
+  - type: table
+    name: Current Tasks
+    filters:
+      and:
+        - note.status != "closed"
+        - note.status != "cancelled"
+    groupBy:
+      property: formula.project_group_sorted
+      direction: ASC
+    order:
+      - formula.code_col
+      - formula.task
+      - formula.current_badge
+      - formula.updated_at
+    sort:
+      - property: formula.current_urgency
+        direction: ASC
+      - property: formula.updated_at
+        direction: DESC
+    columnSize:
+      formula.code_col: 84
+      formula.task: 360
+      formula.current_badge: 148
+      formula.updated_at: 148
+  - type: table
+    name: Recent Activity
+    filters:
+      and:
+        - '["closed", "cancelled", "completed"].contains(note.status)'
+    groupBy:
+      property: formula.time_bucket
+      direction: ASC
+    order:
+      - formula.code_col
+      - formula.task
+      - formula.project_group
+      - formula.status_badge
+      - formula.updated_at
+    sort:
+      - property: formula.updated_at
+        direction: DESC
+  - type: table
+    name: All Tasks
+    order:
+      - formula.code_col
+      - formula.task
+      - formula.project_group
+      - formula.status_badge
+      - formula.review_badge
+      - formula.updated_at
+    sort:
+      - property: formula.updated_at
+        direction: DESC

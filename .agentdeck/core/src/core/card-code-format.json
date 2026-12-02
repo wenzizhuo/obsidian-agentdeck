@@ -1,0 +1,14 @@
+{
+  "defaults": {
+    "prefix": "ad",
+    "acceptedPrefixes": [
+      "ah"
+    ],
+    "defaultProjectMode": "hierarchical",
+    "projectModes": {},
+    "inboxStyle": "hash",
+    "allowInitZero": true
+  },
+  "prefixPattern": "[a-z][a-z0-9]*",
+  "bodyPattern": "[a-z0-9]+(?:\\.[a-z0-9]+(?:\\.[1-9][0-9]*)*)?"
+}

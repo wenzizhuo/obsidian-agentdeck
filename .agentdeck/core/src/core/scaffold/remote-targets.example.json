@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "targets": {
+    "gpu-node-1": {
+      "sshHost": "gpu-node-1",
+      "probePath": "/opt/agentdeck/agentdeck_remote_probe.py",
+      "allowedRoots": {
+        "workspace": "/home/user/projects/example-project",
+        "logs": "/home/user/logs"
+      },
+      "queueAdapter": {
+        "type": "slurm",
+        "user": "user"
+      },
+      "timeoutMs": 8000
+    },
+    "dev-tmux": {
+      "sshHost": "dev-box",
+      "probePath": "/home/user/.local/bin/agentdeck_remote_probe.py",
+      "allowedRoots": {
+        "repo": "/home/user/workspace"
+      },
+      "queueAdapter": {
+        "type": "tmux"
+      },
+      "timeoutMs": 8000
+    }
+  }
+}

@@ -1,0 +1,35 @@
+ShareLane pixel office and log presentation
+https://github.com/Two19Labs/Sharelane-by-Two19-Labs
+Local source commit 0a43590fde574bf25788111793ea3d1c786518e2
+
+Generated character art
+assets/actors.png and assets/actors.json are generated locally by assets/export_actors.py
+from the user-supplied Q-style three-view reference sheets for the five local
+agent personas. The 4x atlas is not derived from the ShareLane sources above.
+
+Source files (SHA-256 of the local checkout)
+8f0d9a0f5ef0de792b0c5491f7617b256118c47d498c0115e96757eec8fa5758  src/dashboard/public/office.js
+3932734610807aaab8b609ff0999f18e8ace43391b46fe5e7c0f9ee3f206af9a  src/dashboard/public/render.js
+63177794a86b28a59c4a9f343180546d4a95dc426ae6bb6c6094060f77980e9a  src/dashboard/public/office.css
+
+MIT License
+
+Copyright (c) 2026 Manthan Kabra
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

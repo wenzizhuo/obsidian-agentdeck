@@ -1,0 +1,11 @@
+{
+  "auth": "oauth2",
+  "mode": "review",
+  "host": "127.0.0.1",
+  "port": 3847,
+  "publicUrl": "https://your-remote-host.example.com",
+  "adminPasswordHash": "scrypt:<run: deck remote-oauth init-admin>",
+  "oauthClientsPath": ".agentdeck/state/remote-oauth-clients.local.json",
+  "agent": "remote-web",
+  "allowedRoots": []
+}

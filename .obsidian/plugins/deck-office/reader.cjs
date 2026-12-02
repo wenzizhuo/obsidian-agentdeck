@@ -1,0 +1,1810 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { StringDecoder } = require('node:string_decoder');
+const telemetryShared = require(path.join(__dirname, '..', '..', '..', '.agentdeck', 'telemetry-shared.cjs'));
+
+const TAIL = 64 * 1024;
+const MAX_IMAGE = 256 * 1024 * 1024;
+const RECENT = 6 * 3600 * 1000;
+const GEMINI_ACTIVE_MS = 120 * 1000;
+// Both vault layouts are scanned so a vault can be renamed between zh and en
+// without losing existing cards and run manifests.
+const AREAS = ['项目', '其他任务', 'Projects', 'Inbox'];
+const SUMMARY_NAMES = new Set(['断点摘要.md', 'Summary.md']);
+const TRANSCRIPT_NAMES = new Set(['交互记录.md', 'Transcript.md']);
+const ROSTER = [
+  ['gemini', 'gemini'], ['codex', 'codex'], ['claude', 'claude'], ['dsh', 'dsh']
+];
+// UI labels are selected from the vault language. `MODE` stays the zh table so
+// older callers and tests keep their existing contract.
+const LABELS = {
+  zh: {
+    work: '工作中',
+    queued: '准备中',
+    review: '待复核',
+    needs: '需处理',
+    paused: '已暂停',
+    idle: '休息中',
+    tired: '休息中',
+    unknown: '状态待更新',
+    coaching: '指导中',
+    joint: '协同中',
+    needsHelp: '需协助',
+    quotaOut: '额度用尽',
+    running: '已运行 ',
+    tool: '工具 ',
+    callTool: '调用工具',
+    command: '执行命令',
+    fileChange: '改文件',
+    reply: '回复',
+    reasoning: '推理',
+    roundDone: '完成一轮',
+    roundFailed: '本轮失败'
+  },
+  en: {
+    work: 'Working',
+    queued: 'Preparing',
+    review: 'In review',
+    needs: 'Needs attention',
+    paused: 'Paused',
+    idle: 'Resting',
+    tired: 'Resting',
+    unknown: 'Status pending',
+    coaching: 'Coaching',
+    joint: 'Collaborating',
+    needsHelp: 'Needs help',
+    quotaOut: 'Quota exhausted',
+    running: 'Running ',
+    tool: 'Tool ',
+    callTool: 'Calling tool',
+    command: 'Running command',
+    fileChange: 'Editing files',
+    reply: 'Replying',
+    reasoning: 'Thinking',
+    roundDone: 'Round complete',
+    roundFailed: 'Round failed'
+  }
+};
+const labelsFor = lang => LABELS[lang] || LABELS.zh;
+const MODE = LABELS.zh;
+const ACTIVE = new Set(['running']);
+const TASK_PRIORITY = ['running', 'coaching', 'needs', 'joint', 'review', 'paused', 'in_progress', 'awaiting', 'queued'];
+// A web-dispatched task finished inside this window gets the compact "直派完成" highlight.
+const WEB_DIRECT_HIGHLIGHT_MS = 10 * 60 * 1000;
+const REMOTE_LIGHT_STALE_MS = 10 * 60 * 1000;
+const isSelfManagedWork = task => task.source === 'checkpoint' && task.state === 'in_progress';
+const taskPriority = task => TASK_PRIORITY.indexOf(isSelfManagedWork(task) && task.status === 'running'
+  ? task.state : task.status);
+const NON_OFFICE_STATES = new Set(['closed', 'deferred', 'cancelled', 'async', 'open', 'queued']);
+const isCurrent = task => !task.dismissed && !NON_OFFICE_STATES.has(task.checkpoint) &&
+  !NON_OFFICE_STATES.has(task.state);
+const ISSUES = new Set([
+  'blocked',
+  'failed',
+  'launch_failed',
+  'timed_out',
+  'interrupted',
+  'orphaned',
+  'needs_reassignment',
+  'needs_recovery'
+]);
+const slash = (value) => value.split(path.sep).join('/');
+const timestamp = (value) =>
+  Date.parse(String(value || '').replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2+08:00')) || 0;
+const stat = (file) => fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+const stamp = (item) => (item ? [item.dev, item.ino, item.size, item.mtimeNs, item.ctimeNs].join('/') : '-');
+
+// Language: explicit env override, then vault config, then vault layout.
+// Absent signals default to zh so existing zh vaults and tests are unchanged.
+function detectLang(root) {
+  const fromEnv = String(process.env.AGENTDECK_LANG || '').trim().toLowerCase();
+  if (fromEnv === 'en' || fromEnv === 'zh') return fromEnv;
+  try {
+    const config = JSON.parse(
+      fs.readFileSync(path.join(root, '.agentdeck/state/deck.config.json'), 'utf8').replace(/^\uFEFF/, '')
+    );
+    const lang = String(config?.lang || '').trim().toLowerCase();
+    if (lang === 'en' || lang === 'zh') return lang;
+  } catch {
+    /* config is optional */
+  }
+  const has = (relative) => {
+    try { return fs.existsSync(path.join(root, relative)); } catch { return false; }
+  };
+  if (has('Dashboard.md') || has('Projects') || has('Inbox')) return 'en';
+  if (has('工作台.md') || has('项目') || has('其他任务')) return 'zh';
+  return 'zh';
+}
+
+// Card numbering: `.agentdeck/state/card-policy.json` `numbering` decides the
+// active code prefix and which legacy prefixes stay readable. Both default to
+// the shipped ad/ah pair so an untouched vault keeps working.
+const DEFAULT_NUMBERING = { prefix: 'ad', acceptedPrefixes: ['ah'] };
+const PREFIX_RE = /^[a-z][a-z\d]*$/i;
+const CODE_BODY = '[a-z\\d]+(?:\\.(?:[1-9]\\d*|[a-z\\d]+)(?:\\.[1-9]\\d*)*)?';
+function readNumbering(root) {
+  const fallback = { prefix: DEFAULT_NUMBERING.prefix, acceptedPrefixes: DEFAULT_NUMBERING.acceptedPrefixes.slice() };
+  let raw;
+  try {
+    const policy = JSON.parse(
+      fs.readFileSync(path.join(root, '.agentdeck/state/card-policy.json'), 'utf8').replace(/^\uFEFF/, '')
+    );
+    raw = policy?.numbering;
+  } catch { return fallback; }
+  if (!raw || typeof raw !== 'object') return fallback;
+  const prefix = typeof raw.prefix === 'string' ? raw.prefix.trim().toLowerCase() : '';
+  const accepted = Array.isArray(raw.acceptedPrefixes)
+    ? raw.acceptedPrefixes
+        .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+        .filter((value) => PREFIX_RE.test(value))
+    : null;
+  return {
+    prefix: PREFIX_RE.test(prefix) ? prefix : fallback.prefix,
+    acceptedPrefixes: accepted === null ? fallback.acceptedPrefixes : accepted
+  };
+}
+function codePrefixPattern(numbering) {
+  const list = [numbering?.prefix, ...(numbering?.acceptedPrefixes || [])]
+    .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+    .filter((value) => PREFIX_RE.test(value));
+  const unique = [...new Set(list.length ? list : [DEFAULT_NUMBERING.prefix, ...DEFAULT_NUMBERING.acceptedPrefixes])];
+  return '(?:' + unique.join('|') + ')';
+}
+const codePattern = (numbering) => new RegExp('^' + codePrefixPattern(numbering) + '-' + CODE_BODY + '$', 'i');
+const codeFilePattern = (numbering) =>
+  new RegExp('^(' + codePrefixPattern(numbering) + '-' + CODE_BODY + ')_', 'i');
+const codePathPattern = (numbering) =>
+  new RegExp('(?:^|[\\\\/])(' + codePrefixPattern(numbering) + '-' + CODE_BODY + ')_', 'i');
+
+function readRange(file, position, length) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    let count = 0;
+    while (count < length) {
+      const n = fs.readSync(fd, buffer, count, length - count, position + count);
+      if (!n) break;
+      count += n;
+    }
+    return buffer.subarray(0, count);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function databaseStamp(file) {
+  const main = stat(file);
+  const wal = stat(file + '-wal');
+  const shm = stat(file + '-shm');
+  // Persistent rollback journals may be retained with a zeroed header.
+  const journal = stat(file + '-journal');
+  if (journal && journal.size > 0n && readRange(file + '-journal', 0, 8).some(Boolean))
+    throw Error('回滚事务正在写入');
+  const index = shm && wal && wal.size > 0n ? readRange(file + '-shm', 0, 96) : null;
+  if (index && (index.length !== 96 || !index.subarray(0, 48).equals(index.subarray(48)) || !index[12]))
+    throw Error('WAL 索引正在更新');
+  const walHead = wal && wal.size >= 32n ? readRange(file + '-wal', 0, 32) : null;
+  return {
+    main,
+    wal,
+    index,
+    key: [stamp(main), stamp(wal), stamp(journal), index?.toString('hex'), walHead?.toString('hex')].join('|')
+  };
+}
+
+// SQLite file format §4. Honor the published wal-index end mark. With an orphan
+// WAL (no shm), recover only its checksummed prefix ending at a commit frame.
+function committedImage(main, wal, index) {
+  if (main.length < 100 || main.toString('ascii', 0, 16) !== 'SQLite format 3\0')
+    throw Error('数据库头不完整');
+  if (!wal.length) return main;
+  if (wal.length < 32) throw Error('WAL 头尚未写完');
+  const magic = wal.readUInt32BE(0);
+  const page = wal.readUInt32BE(8);
+  const dbPage = main.readUInt16BE(16) || 0;
+  if (
+    page < 512 ||
+    page > 65536 ||
+    (page & (page - 1)) !== 0 ||
+    ![0x377f0682, 0x377f0683].includes(magic) ||
+    wal.readUInt32BE(4) !== 3007000 ||
+    page !== (dbPage === 1 ? 65536 : dbPage)
+  )
+    throw Error('WAL 格式待确认');
+  const nativeWord = os.endianness() === 'LE' ? 'readUInt32LE' : 'readUInt32BE';
+  const word = magic === 0x377f0682 ? 'readUInt32LE' : 'readUInt32BE';
+  const salt = wal.subarray(16, 24);
+  const published = index ? index[nativeWord](16) : null;
+  if (published === 0) return main;
+  if (index && !index.subarray(32, 40).equals(salt)) throw Error('WAL 正在切换代际');
+  let a = 0,
+    b = 0;
+  function checksum(start, length) {
+    for (let i = start; i < start + length; i += 8) {
+      a = (a + wal[word](i) + b) >>> 0;
+      b = (b + wal[word](i + 4) + a) >>> 0;
+    }
+  }
+  checksum(0, 24);
+  if (wal.readUInt32BE(24) !== a || wal.readUInt32BE(28) !== b) throw Error('WAL 头校验失败');
+  const stride = page + 24;
+  const frames = Math.floor((wal.length - 32) / stride);
+  if (published !== null && published > frames) throw Error('WAL 提交尚未完整');
+  let committed = 0,
+    pages = 0;
+  for (let n = 0; n < (published ?? frames); n++) {
+    const at = 32 + n * stride;
+    if (!wal.subarray(at + 8, at + 16).equals(salt) || !wal.readUInt32BE(at)) break;
+    checksum(at, 8);
+    checksum(at + 24, page);
+    if (a !== wal.readUInt32BE(at + 16) || b !== wal.readUInt32BE(at + 20)) break;
+    const size = wal.readUInt32BE(at + 4);
+    if (size) {
+      committed = n + 1;
+      pages = size;
+    }
+  }
+  if (
+    index &&
+    (committed !== published ||
+      pages !== index[nativeWord](20) ||
+      a !== index[nativeWord](24) ||
+      b !== index[nativeWord](28))
+  )
+    throw Error('WAL 提交校验待重试');
+  if (!committed) return main;
+  if (pages * page > MAX_IMAGE) throw Error('数据库超过内存快照上限');
+  const out = Buffer.alloc(pages * page);
+  main.copy(out);
+  for (let n = 0; n < committed; n++) {
+    const at = 32 + n * stride;
+    const number = wal.readUInt32BE(at);
+    if (number <= pages) wal.copy(out, (number - 1) * page, at + 24, at + stride);
+  }
+  return out;
+}
+
+function readSnapshot(file, previous, query) {
+  const before = databaseStamp(file);
+  if (!before.main) return { key: '', state: 'missing', rows: [] };
+  if (previous?.key === before.key) return previous;
+  if ([before.main, before.wal].some((s) => s && s.size > BigInt(MAX_IMAGE)))
+    throw Error('数据库超过内存快照上限');
+  const main = fs.readFileSync(file);
+  const wal = before.wal ? fs.readFileSync(file + '-wal') : Buffer.alloc(0);
+  if (databaseStamp(file).key !== before.key) throw Error('数据库正在提交');
+  const image = committedImage(main, wal, before.index);
+  // sqlite3_deserialize requires rollback format. These two bytes belong only to our private image.
+  image[18] = image[19] = 1;
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.deserialize(image);
+    db.exec('PRAGMA query_only=ON');
+    return {
+      key: before.key, state: 'ok', rows: query(db),
+      fileId: before.main.dev + '/' + before.main.ino
+    };
+  } finally {
+    db.close();
+  }
+}
+
+function readTaskRows(file, previous) {
+  return readSnapshot(file, previous, (db) => {
+    const columns = new Set(
+      db
+        .prepare('PRAGMA table_info(tasks)')
+        .all()
+        .map((c) => c.name)
+    );
+    if (!['id', 'agent', 'status'].every((c) => columns.has(c))) throw Error('任务表不可用');
+    const names = [
+      'id',
+      'agent',
+      'status',
+      'title',
+      'caller_agent',
+      'parent_id',
+      'project_name',
+      'started_at',
+      'conversation_closed_at',
+      'created_at',
+      'updated_at',
+      'finished_at',
+      'mirror_path',
+      'log_path',
+      'model',
+      'model_override',
+      'observed_model',
+      'changed_files_json',
+      'dismissed_at',
+      'worker_pid',
+      'no_card',
+      'reassignments',
+      'rework_of',
+      'scope_json',
+    ];
+    const fields = names.map((c) => (columns.has(c) ? c : 'NULL AS ' + c));
+    if (columns.has('prompt')) fields.push('substr(prompt,1,160) AS prompt');
+    return db.prepare('SELECT ' + fields.join(',') + ' FROM tasks').all();
+  });
+}
+
+function readTaskExtras(file, previous) {
+  return readSnapshot(file, previous, (db) => {
+    const tables = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name)
+    );
+    let runs = [];
+    if (tables.has('task_runs')) {
+      const runCols = new Set(db.prepare('PRAGMA table_info(task_runs)').all().map((c) => c.name));
+      const resumedSel = runCols.has('resumed') ? 'resumed' : '0 AS resumed';
+      runs = db.prepare(`SELECT id, task_id, agent, model, effort, ${resumedSel}, status, started_at, finished_at, usage_json FROM task_runs ORDER BY id DESC LIMIT 500`).all();
+    }
+    const reviews = tables.has('task_reviews')
+      ? db.prepare('SELECT task_id, delivery_round, status FROM task_reviews').all()
+      : [];
+    const notices = tables.has('notices')
+      ? db.prepare("SELECT id, task_id, kind, message, created_at FROM notices WHERE kind = 'web_handoff' AND delivered_at IS NULL ORDER BY id DESC LIMIT 20").all()
+      : [];
+    const staged = tables.has('staged_commands')
+      ? db.prepare("SELECT id, task_id, command, cwd, purpose, created_at FROM staged_commands WHERE status = 'staged' ORDER BY id DESC LIMIT 20").all()
+      : [];
+    return { runs, reviews, notices, staged };
+  });
+}
+
+// Vault areas are bilingual: a project card lives under `项目/<name>/` in a zh
+// vault and `Projects/<name>/` in an en vault. Inbox cards stay area-level.
+const inboxLabel = (lang) => (lang === 'en' ? 'Inbox' : '其他任务');
+
+function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh', numbering = DEFAULT_NUMBERING) {
+  const cutoff = nowMs - 30 * 24 * 3600 * 1000;
+  const reviewMap = new Map();
+  for (const r of sqlExtras?.reviews || []) {
+    const prev = reviewMap.get(r.task_id);
+    if (!prev || (r.delivery_round || 0) >= (prev.delivery_round || 0)) {
+      reviewMap.set(r.task_id, r);
+    }
+  }
+  const seen = new Set();
+  const sqlRunKeys = new Set();
+  const samples = [];
+  const toDay = (ms) => {
+    const d = new Date(ms + 8 * 3600 * 1000);
+    return d.toISOString().slice(0, 10);
+  };
+  const cleanProject = (raw) => {
+    const s = typeof raw === 'string' ? raw.trim() : '';
+    if (!s || ['null', 'none', 'undefined', '~'].includes(s.toLowerCase())) return '';
+    return s;
+  };
+  // Shared run identity so a SQL row and its Python manifest count once.
+  const runIdentity = (taskId, agent, ms) => `${taskId || ''}\0${agent || ''}\0${ms}`;
+  const projectFromPath = (raw) => {
+    const s = typeof raw === 'string' ? raw.replace(/\\/g, '/') : '';
+    if (!s) return '';
+    const named = /(?:^|\/)(?:项目|Projects)\/([^/]+)\//.exec(s);
+    if (named) return cleanProject(named[1]);
+    const inbox = /(?:^|\/)(?:其他任务|Inbox)\//.exec(s);
+    if (inbox) return inboxLabel(lang);
+    return '';
+  };
+  const normalizeModelEffort = telemetryShared.normalizeTelemetryIdentity;
+  const extractCacheMetrics = (usageInput) => {
+    let u = usageInput;
+    if (typeof u === 'string' && u.trim()) {
+      try { u = JSON.parse(u); } catch { u = null; }
+    }
+    if (!u || typeof u !== 'object') return { inputTokens: null, cachedTokens: null };
+    const freshExplicit = Number(u.freshInputTokens ?? u.fresh_input_tokens);
+    const inp = Number(u.inputTokens ?? u.input_tokens);
+    const cachedRaw = Number(u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? 0);
+    const cached = Number.isFinite(cachedRaw) && cachedRaw >= 0 ? cachedRaw : 0;
+    const hasIndependentCache = u.cache_read_input_tokens !== undefined || u.cache_read_tokens !== undefined;
+    let totalInput = null;
+    if (Number.isFinite(freshExplicit) && freshExplicit >= 0) {
+      totalInput = freshExplicit + cached;
+    } else if (Number.isFinite(inp) && inp > 0) {
+      totalInput = (hasIndependentCache || cached > inp) ? (inp + cached) : inp;
+    } else if (cached > 0) {
+      totalInput = cached;
+    }
+    if (!Number.isFinite(totalInput) || totalInput <= 0) return { inputTokens: null, cachedTokens: null };
+    return {
+      inputTokens: totalInput,
+      cachedTokens: Math.min(totalInput, cached),
+    };
+  };
+  const parentTaskIds = new Set();
+  const taskHasWorkerRuns = new Set();
+  for (const t of sqlRowsMap.values()) {
+    if (t?.parent_id) parentTaskIds.add(t.parent_id);
+  }
+  for (const r of sqlExtras?.runs || []) {
+    const ag = String(r.agent || '').trim().toLowerCase();
+    if (ag && ag !== 'antigravity' && r.task_id) taskHasWorkerRuns.add(r.task_id);
+  }
+  for (const r of rawRuns || []) {
+    const ag = String(r.agent || '').trim().toLowerCase();
+    if (ag && ag !== 'antigravity' && r.task_id) taskHasWorkerRuns.add(r.task_id);
+  }
+
+  for (const r of sqlExtras?.runs || []) {
+    if (r.status === 'running') continue;
+    const ms = Date.parse(r.started_at || '');
+    if (!Number.isFinite(ms) || ms < cutoff) continue;
+    const key = `sql:${r.id}`;
+    seen.add(key);
+    const task = sqlRowsMap.get(r.task_id);
+    const dur = r.finished_at && Number.isFinite(Date.parse(r.finished_at))
+      ? Math.max(0, (Date.parse(r.finished_at) - ms) / 1000)
+      : null;
+    const cache = extractCacheMetrics(r.usage_json);
+    const id = normalizeModelEffort(r.agent, r.model || task?.observed_model || task?.model_override, r.effort);
+    const ok = r.status === 'completed';
+    const cancelled = r.status === 'cancelled';
+    const isOrchestrator = (r.task_id && parentTaskIds.has(r.task_id)) ||
+      (id.agent === 'antigravity' && Boolean(r.task_id && taskHasWorkerRuns.has(r.task_id)));
+    sqlRunKeys.add(runIdentity(r.task_id, id.agent, ms));
+    samples.push({
+      _key: key,
+      _taskId: r.task_id || null,
+      _ms: ms,
+      _reassignments: Number(task?.reassignments || 0),
+      _isOrchestrator: isOrchestrator,
+      _cancelled: cancelled,
+      day: toDay(ms),
+      project: cleanProject(task?.project_name) || projectFromPath(task?.mirror_path) || inboxLabel(lang),
+      agent: id.agent,
+      model: id.model,
+      effort: id.effort,
+      ok,
+      firstPass: !ok ? false : null,
+      firstPassScore: null,
+      durationSec: dur,
+      inputTokens: cache.inputTokens,
+      cachedTokens: cache.cachedTokens,
+    });
+  }
+  for (const r of rawRuns || []) {
+    const state = String(r.state || '').trim().toLowerCase();
+    if (state === 'starting' || state === 'running') continue;
+    const ms = Date.parse(r.started_at || '');
+    if (!Number.isFinite(ms) || ms < cutoff) continue;
+    const cache = extractCacheMetrics(r.usage || r.usage_json);
+    const id = normalizeModelEffort(r.agent, r.model, r.effort);
+    const taskId = typeof r.task_id === 'string' ? r.task_id.trim() : null;
+    // A Python manifest that mirrors a SQL task_runs row (same task, agent and
+    // start time) is the same physical run; skip it instead of double counting.
+    if (sqlRunKeys.has(runIdentity(taskId, id.agent, ms))) continue;
+    const key = `raw:${r.run_id || r.id || ms}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cancelled = state === 'cancelled' || state === 'interrupted';
+    const ok = (!state || state === 'completed') && (r.exit_code === undefined || r.exit_code === 0);
+    const isOrchestrator = (taskId && parentTaskIds.has(taskId)) ||
+      (id.agent === 'antigravity' && Boolean(taskId && taskHasWorkerRuns.has(taskId)));
+    samples.push({
+      _key: key,
+      _taskId: taskId,
+      _ms: ms,
+      _reassignments: 0,
+      _isOrchestrator: isOrchestrator,
+      _cancelled: cancelled,
+      day: toDay(ms),
+      project: cleanProject(r.project_name) || cleanProject(r.project) || projectFromPath(r.transcript) || inboxLabel(lang),
+      agent: id.agent,
+      model: id.model,
+      effort: id.effort,
+      ok,
+      firstPass: !ok ? false : (typeof r.first_pass === 'boolean' ? r.first_pass : null),
+      firstPassScore: null,
+      durationSec: typeof r.duration_sec === 'number' ? r.duration_sec : null,
+      inputTokens: cache.inputTokens,
+      cachedTokens: cache.cachedTokens,
+    });
+  }
+
+  // Shared leaf grouping (same module as the CLI telemetry.ts): full rework_of chain with
+  // short-code resolution (full dotted card code parsed from mirror_path) + no_card heuristics.
+  const codeToTaskId = new Map();
+  const codeFromMirror = codePathPattern(numbering);
+  for (const t of sqlRowsMap.values()) {
+    const m = codeFromMirror.exec(String(t?.mirror_path || ''));
+    if (m && t.id) codeToTaskId.set(m[1].toLowerCase(), t.id);
+  }
+  const reviewStatusById = new Map();
+  for (const [id, r] of reviewMap) reviewStatusById.set(id, r.status);
+  const reworkGroups = telemetryShared.buildReworkGroups({
+    tasks: [...sqlRowsMap.values()],
+    parentTaskIds,
+    reviews: reviewStatusById,
+    codeToTaskId
+  });
+  const uf = { has: (id) => reworkGroups.has(id) };
+  const ufFind = (id) => reworkGroups.find(id);
+
+  const leafUnits = new Map();
+  for (const s of samples) {
+    if (s._isOrchestrator) continue;
+    const lk = (s._taskId && uf.has(s._taskId))
+      ? `b:${ufFind(s._taskId)}`
+      : (s._taskId ? `t:${s._taskId}` : `r:${s._key}`);
+    const list = leafUnits.get(lk) || [];
+    list.push(s);
+    leafUnits.set(lk, list);
+  }
+
+  const resolveAncestorOutcome = (taskId) => telemetryShared.resolveAncestorOutcome(taskId, {
+    getParentId: (id) => sqlRowsMap.get(id)?.parent_id || undefined,
+    getStatus: (id) => sqlRowsMap.get(id)?.status,
+    getReview: (id) => reviewMap.get(id)?.status
+  });
+
+  for (const list of leafUnits.values()) {
+    list.sort((a, b) => a._ms - b._ms || a._key.localeCompare(b._key));
+    const latest = list[list.length - 1];
+    const maxReassign = list.reduce((acc, x) => Math.max(acc, x._reassignments || 0), 0);
+    const n = Math.max(list.length, 1 + maxReassign);
+    const task = latest._taskId ? sqlRowsMap.get(latest._taskId) : null;
+    const rev = latest._taskId ? reviewMap.get(latest._taskId)?.status : null;
+    let score = null;
+    if (latest._cancelled || task?.status === 'cancelled' || rev === 'failed' || !latest.ok) {
+      score = 0;
+    } else if (rev === 'passed' || task?.status === 'closed') {
+      score = 1 / n;
+    } else if (latest._taskId) {
+      const anc = resolveAncestorOutcome(latest._taskId);
+      if (anc === 'passed') score = 1 / n;
+      else if (anc === 'failed' || anc === 'cancelled') score = 0;
+    }
+    if (score !== null) {
+      latest.firstPassScore = score;
+      latest.firstPass = score >= 1;
+    }
+  }
+
+  for (const s of samples) {
+    delete s._key;
+    delete s._taskId;
+    delete s._ms;
+    delete s._reassignments;
+    delete s._isOrchestrator;
+    delete s._cancelled;
+  }
+  return { runs: samples };
+}
+
+function buildPendingAlerts(sqlExtras, sqlRowsMap, lang = 'zh') {
+  const text = lang === 'en'
+    ? { handoff: 'New web handoff request', staged: 'Staged command waiting to run', takeover: 'Taking over' }
+    : { handoff: '收到新的 Web 交接指令', staged: '待执行暂存命令', takeover: '接手执行' };
+  const handoffs = [];
+  for (const n of sqlExtras?.notices || []) {
+    let payload = {};
+    try { payload = JSON.parse(n.message || '{}'); } catch {}
+    const ref = payload.cardCode || payload.taskId || n.task_id || '';
+    handoffs.push({
+      id: `notice:${n.id}`,
+      code: payload.cardCode || '',
+      taskId: payload.taskId || n.task_id || '',
+      summary: String(payload.summary || text.handoff).slice(0, 120),
+      copyCmd: ref
+        ? `python -B -X utf8 .agentdeck/agent_dispatch.py handoff --task-dir ${ref} --status in_progress --log "${text.takeover}"`
+        : '',
+    });
+  }
+  const stagedCommands = [];
+  for (const c of sqlExtras?.staged || []) {
+    const task = sqlRowsMap.get(c.task_id);
+    stagedCommands.push({
+      id: `cmd:${c.id}`,
+      taskId: c.task_id,
+      title: task?.title || c.task_id,
+      purpose: String(c.purpose || text.staged),
+      command: String(c.command || ''),
+      copyCmd: String(c.command || ''),
+    });
+  }
+  return { handoffs, stagedCommands };
+}
+
+function within(root, file) {
+  const relative = path.relative(root, file);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+function existing(root, candidate) {
+  if (!candidate) return null;
+  const full = path.resolve(root, candidate);
+  try {
+    return within(root, full) && within(root, fs.realpathSync(full)) && fs.statSync(full).isFile()
+      ? full
+      : null;
+  } catch {
+    return null;
+  }
+}
+function filesBelow(dir, depth, accept, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory() && depth) filesBelow(file, depth - 1, accept, out);
+    else if (entry.isFile() && accept(entry.name)) out.push(file);
+  }
+  return out;
+}
+function frontmatter(text) {
+  const head = text.replace(/^\uFEFF/, '').match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const data = {};
+  if (!head) return data;
+  for (const line of head[1].split(/\r?\n/)) {
+    const pair = line.match(/^([a-z_]+):[ \t]*(.*)$/);
+    if (!pair) continue;
+    let value = pair[2].trim();
+    if (value.startsWith('"')) {
+      try {
+        value = JSON.parse(value);
+      } catch {
+        value = value.slice(1, -1);
+      }
+    } else if (value.startsWith("'")) value = value.slice(1, -1).replace(/''/g, "'");
+    data[pair[1]] = value === 'null' ? '' : value;
+  }
+  return data;
+}
+// Accepts a frontmatter `code:`, the card file name or a run/mirror path stem.
+// Any configured prefix (active + accepted legacy) and full dotted codes parse here.
+function taskCode(value, file, numbering = DEFAULT_NUMBERING) {
+  const clean = typeof value === 'string' ? value.trim() : '';
+  if (clean && codePattern(numbering).test(clean)) return clean;
+  return codeFilePattern(numbering).exec(path.basename(file || ''))?.[1];
+}
+function interactionAnchor(root, relative, cache, lang = 'zh') {
+  // Current cards use i18n.json `progress`: "# Progress and Execution History" /
+  // "# 进展与执行记录"; older cards keep "# Progress & Interactions" / "# 交互记录"
+  // as a fallback match. A summary card itself opens at the top.
+  if (!relative || SUMMARY_NAMES.has(path.basename(relative))) return null;
+  const file = existing(root, relative);
+  if (file) {
+    try {
+      const info = fs.statSync(file), signature = stamp(info);
+      const previous = cache.get(file);
+      if (previous?.signature === signature) return previous.anchor;
+      const size = Math.min(Number(info.size || 0), 2 * 1024 * 1024);
+      const text = readRange(file, 0, size).toString('utf8');
+      const anchor =
+        /^#{1,2}[ \t]+Progress and Execution History[ \t]*$/m.test(text) ? '#Progress and Execution History' :
+        /^#{1,2}[ \t]+进展与执行记录[ \t]*$/m.test(text) ? '#进展与执行记录' :
+        /^#{1,2}[ \t]+Progress & Interactions[ \t]*$/m.test(text) ? '#Progress & Interactions' :
+        /^#{1,2}[ \t]+交互记录[ \t]*$/m.test(text) ? '#交互记录' :
+        (lang === 'en' ? '#Progress & Interactions' : '#交互记录');
+      cache.set(file, { signature, anchor });
+      return anchor;
+    } catch { /* Fall back to the legacy anchor. */ }
+  }
+  return lang === 'en' ? '#Progress & Interactions' : '#交互记录';
+}
+function displayMode(task, now) {
+  if (task.checkpoint === 'closed' || task.dismissed) return null;
+  if (ACTIVE.has(task.state)) return task.state === 'running' ? 'work' : 'queued';
+  if (task.state === 'paused') return 'paused';
+  if (task.checkpoint === 'blocked' || task.review === 'failed') return 'needs';
+  if (['deferred', 'cancelled'].includes(task.checkpoint) || task.state === 'cancelled') return null;
+  if (ISSUES.has(task.state))
+    return task.source === 'python' || now - timestamp(task.updated) < RECENT ? 'needs' : null;
+  // A no_card slice reports to its parent controller. Completed changed files are
+  // delivery evidence for that parent, not a standalone human review request.
+  const sliceDelivered = task.noCard && task.state === 'completed' && !task.mirror && task.review !== 'pending';
+  if (
+    !sliceDelivered &&
+    task.state === 'completed' &&
+    task.review !== 'passed' &&
+    (task.review === 'pending' || (task.changed && now - timestamp(task.updated) < RECENT))
+  )
+    return 'review';
+  if (isSelfManagedWork(task)) return 'work';
+  return null;
+}
+function agentKey(name) {
+  const key = String(name || '').trim().toLowerCase();
+  if (['antigravity', 'antigravity-cli', 'agy', 'gemini'].includes(key)) return 'gemini';
+  if (['claude', 'claude?', 'claude code', 'claude code · deepseek'].includes(key)) return 'claude';
+  if (['dsh', 'deepseek', 'deepseek-direct'].includes(key)) return 'dsh';
+  return key;
+}
+
+function modelId(value) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return /^[a-z0-9][a-z0-9._-]*$/i.test(id) && id.toLowerCase() !== 'default' ? id : '';
+}
+
+function logJson(text) {
+  try { return JSON.parse(text.trim()); }
+  catch { return null; }
+}
+
+const ACTION_TAIL = 12 * 1024;
+// Compact "last action" labels for the live pulse. Unknown event shapes stay silent.
+function logActionLabel(line, lang = 'zh') {
+  const labels = labelsFor(lang);
+  const event = logJson(line);
+  if (!event || typeof event !== 'object') return '';
+  const item = event.item && typeof event.item === 'object' ? event.item : event;
+  const tool = typeof item.tool === 'string' ? item.tool.trim() : '';
+  if (item.type === 'mcp_tool_call') return tool ? labels.tool + tool : labels.callTool;
+  if (item.type === 'command_execution' || item.type === 'shell_command') return labels.command;
+  if (item.type === 'file_change' || item.type === 'patch_apply') return labels.fileChange;
+  if (item.type === 'agent_message') return labels.reply;
+  if (item.type === 'reasoning') return labels.reasoning;
+  if (event.type === 'turn.completed') return labels.roundDone;
+  if (event.type === 'turn.failed') return labels.roundFailed;
+  const command = event?.result?.command?.name || event?.command?.name;
+  if (typeof command === 'string' && command) return 'agy ' + command;
+  return '';
+}
+
+function antigravityEventModel(event) {
+  const result = event?.result || event;
+  return modelId(result?.model) || modelId(result?.model_id) || modelId(result?.model_name) ||
+    modelId(event?.message?.model) ||
+    (result?.command?.name === 'model' ? modelId(result.command.data?.id) : '');
+}
+
+function antigravityLogModel(text, since) {
+  const start = Math.max(text.lastIndexOf('\nDeck Core run: '), text.lastIndexOf('\nShareLane run: '));
+  const segment = text.slice(start < 0 ? 0 : start + 1);
+  const header = /^(?:Deck Core|ShareLane) run: ([^\r\n]+)\r?\nModel: ([^\r\n]*)\r?\nStarted: ([^\r\n]+)/.exec(segment);
+  if (header && (agentKey(header[1]) !== 'gemini' ||
+      (since && timestamp(header[3]) < timestamp(since)))) return '';
+  const body = segment.replace(/^\[stdout\] /gm, '');
+  const whole = antigravityEventModel(logJson(body));
+  if (whole) return whole;
+  for (const line of body.split('\n').reverse()) {
+    const model = antigravityEventModel(logJson(line));
+    if (model) return model;
+  }
+  return modelId(header?.[2].split(' · ')[0]);
+}
+
+const roleIds = new Set(ROSTER.map(([id]) => id));
+function knownRole(value) {
+  const key = agentKey(value);
+  return roleIds.has(key) ? key : '';
+}
+
+function elapsedLabel(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const total = Math.floor(ms / 1000);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) return hours + 'h' + String(minutes).padStart(2, '0') + 'm';
+  if (minutes) return minutes + 'm' + String(seconds).padStart(2, '0') + 's';
+  return seconds + 's';
+}
+
+function coordination(current) {
+  const meetings = new Map();
+  const involvement = new Map();
+  const formal = new Set();
+  const assign = (kind, id, members) => {
+    for (const [role, task] of members)
+      if (!meetings.has(role)) meetings.set(role, { kind, id, task });
+  };
+  const participant = (task, owner) =>
+    [...new Set([knownRole(task.agent), knownRole(owner)].filter(Boolean))].map(role => [role, task]);
+  const record = (kind, members) => {
+    for (const [agent, task] of members) {
+      if (!involvement.has(agent)) involvement.set(agent, new Map());
+      involvement.get(agent).set(task.id, kind);
+    }
+  };
+  const stopped = current.filter(t => !t.runs.length);
+  for (const t of current) {
+    const blocked = !t.runs.length && (t.checkpoint === 'blocked' || ['blocked', 'needs_reassignment'].includes(t.state));
+    const help = t.coordinationState === 'needs_help';
+    if (blocked || help || t.mode === 'needs') {
+      const members = participant(t, t.reviewer || t.sender);
+      if (help) {
+        for (const run of t.runs) {
+          if (knownRole(run.agent) && !members.some(([agent]) => agent === run.agent))
+            members.push([run.agent, t]);
+        }
+      }
+      record('needs', members);
+      if (!blocked && !help) continue;
+      formal.add(t.id);
+      assign('needs', t.id, members);
+    }
+  }
+
+  const active = current.filter(t => t.runs.length && !formal.has(t.id) &&
+    (t.coordinationState === 'active' || t.runs.some(r => r.state === 'running')));
+  const groups = [];
+  for (const task of active) {
+    const connected = groups.filter(group => group.some(other =>
+      Boolean(task.task_id && task.task_id === other.parentId) ||
+      Boolean(other.task_id && other.task_id === task.parentId) ||
+      Boolean(task.project && task.project === other.project &&
+        task.collaborationId && task.collaborationId === other.collaborationId)
+    ));
+    const group = [task];
+    for (const other of connected) {
+      group.push(...other);
+      groups.splice(groups.indexOf(other), 1);
+    }
+    groups.push(group);
+  }
+  for (const group of groups) {
+    const members = new Map();
+    const entries = [];
+    for (const t of group) {
+      const explicit = t.coordinationState === 'active';
+      for (const run of t.runs) {
+        if ((explicit || run.state === 'running') && knownRole(run.agent)) entries.push([run.agent, t]);
+      }
+      if (explicit) {
+        const peer = knownRole(t.collaborator || t.sender);
+        if (peer) entries.push([peer, t]);
+      }
+    }
+    for (const [role, task] of entries) if (!members.has(role)) members.set(role, task);
+    if (members.size < 2) continue;
+    for (const task of group) formal.add(task.id);
+    record('joint', entries);
+    assign('joint', group.map(t => t.id).sort().join('|'), [...members]);
+  }
+
+  const coachingList = new Map();
+  for (const task of current) {
+    const sender = knownRole(task.sender);
+    if (sender && !formal.has(task.id) &&
+        task.runs.some(run => run.agent !== sender)) {
+      if (!coachingList.has(sender)) coachingList.set(sender, []);
+      coachingList.get(sender).push(task);
+    }
+  }
+  const busy = new Set(coachingList.keys());
+  for (const task of current) for (const run of task.runs) busy.add(run.agent);
+  for (const task of stopped) {
+    if (task.mode !== 'review') continue;
+    const members = participant(task, task.reviewer || task.sender);
+    // Explicit help remains the primary status when the same card also awaits review.
+    if (formal.has(task.id)) continue;
+    record('review', members);
+    const available = members.filter(([agent]) => !busy.has(agent));
+    assign('review', task.id, available);
+  }
+  return { meetings, coachingList, involvement };
+}
+
+function actorTasks(agent, current, guided, involvement) {
+  const active = new Map();
+  const workload = { parallel: 0, running: 0, queued: 0, coaching: 0, attention: 0, active: 0 };
+  for (const task of current) {
+    const running = task.runs.find(run => run.agent === agent && run.state === 'running');
+    const queued = task.runs.find(run => run.agent === agent && run.state !== 'running');
+    const run = running || queued;
+    const coaching = guided.has(task.id);
+    const coordination = involvement?.get(task.id);
+    const own = task.agent === agent;
+    const selfManaged = own && isSelfManagedWork(task);
+    const awaiting = (own || knownRole(task.sender) === agent) &&
+      (task.mode === 'paused' ? 'paused' : task.state === 'awaiting_round' ? 'awaiting' : null);
+    // The details view uses the same execution badge for self-managed work.
+    const status = (running && 'running') || (queued && 'queued') || (coaching && 'coaching') ||
+      coordination || (selfManaged && 'running') || awaiting;
+    if (!status || active.has(task.id)) continue;
+    const attention = coordination === 'needs' || coordination === 'review' ? coordination : null;
+    const role = run ? 'executor' : coaching ? 'coach' : own ? 'executor' :
+      coordination === 'review' ? 'reviewer' : 'participant';
+    active.set(task.id, {
+      ...task, status, role, attention,
+      ...(run ? { state: run.state, log: run.log, round: run.round ?? task.round,
+        model: run.model,
+        source: run.source, mode: running ? 'work' : 'queued' } : {})
+    });
+    if (running) workload.running++;
+    if (queued && !running) workload.queued++;
+    if (coaching) workload.coaching++;
+    if (run || coaching) workload.parallel++;
+    if (attention) workload.attention++;
+  }
+  const activeTasks = [...active.values()].sort((a, b) => taskPriority(a) - taskPriority(b));
+  workload.active = activeTasks.length;
+  return { activeTasks, workload };
+}
+function firstLine(value) {
+  return String(value || '')
+    .split(/\r?\n/, 1)[0]
+    .trim();
+}
+function notePath(root, dir, entry, fallback) {
+  const candidates = [entry, path.basename(entry || '')]
+    .concat(Array.isArray(fallback) ? fallback : [fallback])
+    .filter(Boolean);
+  for (const candidate of candidates) {
+    const local = existing(dir, candidate);
+    if (local) return slash(path.relative(root, local));
+  }
+  return null;
+}
+function logPath(root, dir, entry, fallback) {
+  const actual = entry ? existing(dir, entry) || existing(root, entry) : existing(dir, fallback);
+  return actual ? slash(path.relative(root, actual)) : null;
+}
+function supervisorState(state, pid) {
+  if (ACTIVE.has(state) && Number.isSafeInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if (e.code === 'ESRCH') return 'needs_recovery';
+    }
+  }
+  return state;
+}
+
+// Read the same optional usage snapshots as the core quota checker.
+function readQuotas(root, now) {
+  const stateDir = process.env.AGENTDECK_STATE_DIR || path.join(root, '.agentdeck', 'state');
+  const config = process.env.AGENTDECK_AGENTS_CONFIG || ['agents.local.yaml', 'agents.yaml', 'agents.example.yaml']
+    .map(name => path.join(stateDir, name)).find(file => fs.existsSync(file));
+  if (!config) return new Map();
+  try {
+    const coreRequire = require('node:module').createRequire(path.join(__dirname, '../../../.agentdeck/core/package.json'));
+    const { agents } = coreRequire('yaml').parse(fs.readFileSync(config, 'utf8')) || {};
+    const quotas = new Map();
+    for (const [agent, adapter] of Object.entries(agents || {})) {
+      const usage = adapter?.usage;
+      if (typeof usage?.file !== 'string' || !usage.file.trim()) continue;
+      try {
+        const report = JSON.parse(fs.readFileSync(path.resolve(stateDir, usage.file), 'utf8'));
+        const age = now - Date.parse(report?.observedAt);
+        if (typeof report?.observedAt !== 'string' || !Array.isArray(report.windows)) continue;
+        const fresh = age >= 0 && age <= 15 * 60_000;
+        const threshold = usage.threshold ?? 7;
+        const windows = report.windows.filter(window =>
+          typeof window?.name === 'string' && window.name.trim() &&
+          Number.isFinite(window.remainingPercent) && window.remainingPercent >= 0 &&
+          window.remainingPercent <= 100 && (window.resetsAt === undefined ||
+            typeof window.resetsAt === 'string' && Date.parse(window.resetsAt) > now)
+        ).map(({ name, remainingPercent, resetsAt }) => ({
+          name, resetsAt,
+          ...(fresh || resetsAt && remainingPercent <= threshold
+            ? { percent: remainingPercent } : { lastObservedPercent: remainingPercent })
+        }));
+        if (!windows.length) continue;
+        const lowest = Math.min(...windows.map(window => window.percent ?? Infinity));
+        quotas.set(agentKey(agent), {
+          windows, threshold, observed: report.observedAt,
+          state: lowest === 0 ? 'depleted' : lowest <= threshold ? 'low' : fresh ? 'ok' : 'unknown'
+        });
+      } catch {
+        // Treat an unavailable or invalid report as unknown for this agent.
+      }
+    }
+    return quotas;
+  } catch {
+    return new Map();
+  }
+}
+
+function recentGeminiActivity(at, now) {
+  return at > 0 && at <= now && now - at <= GEMINI_ACTIVE_MS;
+}
+
+function geminiSessions(rows) {
+  const sessions = new Map();
+  for (const row of rows) {
+    const count = row.step_count;
+    if (!row.conversation_id || !Number.isSafeInteger(count) || count < 0) continue;
+    const numeric = Number(row.last_modified_time);
+    const when = Number.isFinite(numeric)
+      ? (numeric > 0 && numeric < 1e11 ? numeric * 1000 : numeric)
+      : timestamp(row.last_modified_time);
+    const other = sessions.get(row.conversation_id);
+    if (!other || when > other.when || (when === other.when && count > other.count))
+      sessions.set(row.conversation_id, { when, count });
+  }
+  return sessions;
+}
+
+function observeGemini(root, cache, now, previous) {
+  const sources = [];
+  let stale = false;
+  let lastStepAt = previous?.lastStepAt || 0;
+  for (const client of ['antigravity','antigravity-cli']) {
+    const file = path.join(root, client, 'conversation_summaries.db');
+    const before = cache.get(file);
+    let source = before;
+    try {
+      const snapshot = readSnapshot(file, before?.snapshot, db => db.prepare(
+        'SELECT conversation_id, step_count, last_modified_time FROM conversation_summaries'
+      ).all());
+      if (snapshot !== before?.snapshot) {
+        const sessions = geminiSessions(snapshot.rows);
+        // A newly seen session or a replaced database is only a baseline.
+        // Growth is evidence when two recent reads observed the same database.
+        if (snapshot.fileId && snapshot.fileId === before?.snapshot?.fileId &&
+            recentGeminiActivity(before.readAt, now)) {
+          for (const [id, row] of sessions) {
+            const old = before.sessions.get(id);
+            if (old && row.count > old.count && row.when >= old.when && row.when <= now) {
+              lastStepAt = now;
+              break;
+            }
+          }
+        }
+        source = { snapshot, sessions, readAt: now };
+        cache.set(file, source);
+      } else {
+        source.readAt = now;
+      }
+    } catch { stale = true; }
+    if (source?.snapshot?.state === 'ok') sources.push(source);
+  }
+  const available = sources.length;
+  stale ||= available < 2;
+  if (previous?.report.stale === stale && previous.sources.length === available &&
+      sources.every((source, i) => source === previous.sources[i])) return previous;
+
+  const latest = new Map();
+  let latestModifiedMs = 0;
+  for (const source of sources) {
+    for (const [id, row] of source.sessions) {
+      if (row.when <= now) latestModifiedMs = Math.max(latestModifiedMs, row.when);
+      const other = latest.get(id);
+      if (!other || row.when > other.when || (row.when === other.when && row.count > other.count)) latest.set(id, row);
+    }
+  }
+  const report = { available, stale, sessions: latest.size,
+    steps: [...latest.values()].reduce((total, row) => total + row.count, 0) };
+  return { sources, report, latestModifiedMs, lastStepAt };
+}
+
+function geminiActivity(root, cache = new Map()) {
+  return observeGemini(root, cache, Date.now()).report;
+}
+
+class OfficeStore {
+  constructor(root, options = {}) {
+    this.root = fs.realpathSync(root);
+    this.lang = detectLang(this.root);
+    this.numbering = readNumbering(this.root);
+    this.raw = path.join(this.root, '.agentdeck', 'raw');
+    this.sqlFile = path.join(this.root, '.agentdeck/state', 'agentdeck.db');
+    this.heartbeatFile = path.join(this.root, '.agentdeck/state', 'remote-heartbeat.json');
+    this.options = options;
+    this.cache = new Map();
+    this.anchorHints = new Map();
+    this.modelHints = new Map();
+    this.notes = new Set();
+    this.runs = new Set();
+    this.legacy = new Map();
+    this.watchers = new Map();
+    this.closed = false;
+    this.lastQuota = 0;
+    this.geminiCache = new Map();
+    this.geminiRoot = options.geminiHome || path.join(os.homedir(), '.gemini');
+  }
+  index() {
+    const warnings = [];
+    try {
+      const rawFiles = filesBelow(
+        this.raw,
+        4,
+        (n) => n.endsWith('.run.json') || /^round-\d+_(?:codex|claude|antigravity|gemini)\.jsonl$/i.test(n)
+      );
+      this.runs = new Set(rawFiles.filter((f) => f.endsWith('.run.json')));
+      this.legacy.clear();
+      for (const file of rawFiles) {
+        const match = /^round-(\d+)_(codex|claude|antigravity|gemini)\.jsonl$/i.exec(path.basename(file));
+        if (!match) continue;
+        const rel = path.relative(this.raw, path.dirname(file)),
+          round = Number(match[1]);
+        if (!this.legacy.has(rel) || this.legacy.get(rel).round < round)
+          this.legacy.set(rel, { file, round, agent: agentKey(match[2]) });
+      }
+    } catch (e) {
+      warnings.push(e.message);
+    }
+    try {
+      this.notes = new Set(
+        AREAS.flatMap((area) =>
+          filesBelow(path.join(this.root, area), 3, (n) =>
+            n.endsWith('.md') && !TRANSCRIPT_NAMES.has(n) && !n.startsWith('交互记录') &&
+            !/^Transcript(?:[-_ ]?\d+)?\.md$/i.test(n))
+        )
+      );
+    } catch (e) {
+      warnings.push(e.message);
+    }
+    this.indexWarning = warnings.join(' · ');
+    for (const key of this.cache.keys())
+      if (!this.notes.has(key) && !this.runs.has(key) && key !== this.heartbeatFile) this.cache.delete(key);
+  }
+  readCached(file, json) {
+    const previous = this.cache.get(file);
+    try {
+      const signature = stamp(stat(file));
+      if (signature === '-') {
+        this.cache.delete(file);
+        return null;
+      }
+      if (previous?.signature === signature) return previous.value;
+      const value = json
+        ? JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+        : frontmatter(readRange(file, 0, 64 * 1024).toString('utf8'));
+      this.cache.set(file, { signature, value });
+      return value;
+    } catch (error) {
+      this.rawWarning = error.message;
+      return previous?.value || null;
+    }
+  }
+  modelHint(relative, agent, since = '') {
+    if (!relative) return '';
+    const file = existing(this.root, relative);
+    if (!file) return '';
+    try {
+      const info = stat(file), size = Number(info?.size || 0);
+      if (!size || (since && Number(info.mtimeMs) < timestamp(since))) return '';
+      const signature = stamp(info) + '/' + since;
+      const previous = this.modelHints.get(relative);
+      if (previous?.signature === signature) return previous.model;
+      const offset = agent === 'gemini' ? Math.max(0, size - TAIL) : 0;
+      const output = readRange(file, offset, Math.min(size, TAIL)).toString('utf8');
+      let model = '';
+      if (agent === 'gemini') {
+        model = antigravityLogModel(output, since);
+      } else {
+        for (const line of output.split('\n')) {
+          const event = logJson(line);
+          model = (event?.type === 'system' && event.subtype === 'init' && event.model) || event?.message?.model || '';
+          if (model) break;
+        }
+      }
+      this.modelHints.set(relative, { signature, model });
+      return model;
+    } catch (error) {
+      this.rawWarning = error.message;
+      return '';
+    }
+  }
+  // Last readable action line from a run log, cached by file stamp.
+  actionHint(relative, lang = 'zh') {
+    if (!relative) return '';
+    const file = existing(this.root, relative);
+    if (!file) return '';
+    try {
+      const info = stat(file), size = Number(info?.size || 0);
+      if (!size) return '';
+      const signature = stamp(info);
+      this.actionHints ||= new Map();
+      const previous = this.actionHints.get(relative);
+      if (previous?.signature === signature) return previous.action;
+      const output = readRange(file, Math.max(0, size - ACTION_TAIL), Math.min(size, ACTION_TAIL)).toString('utf8');
+      let action = '';
+      const lines = output.split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        action = logActionLabel(lines[i], lang);
+        if (action) break;
+      }
+      this.actionHints.set(relative, { signature, action });
+      return action;
+    } catch (error) {
+      this.rawWarning = error.message;
+      return '';
+    }
+  }
+  // Optional remote compute lights. Missing config stays silent (no lights at all).
+  remoteLights(now) {
+    const file = this.options.remoteTargetsPath ||
+      path.join(this.root, '.agentdeck/state', 'remote-targets.local.json');
+    let configured = false;
+    try {
+      configured = fs.existsSync(file);
+    } catch {
+      configured = false;
+    }
+    if (!configured) return null;
+    return this.remoteLightsFromCache(now);
+  }
+  remoteLightsFromCache(now) {
+    const base = path.join(this.root, '.agentdeck', 'raw', 'remote');
+    const lights = [];
+    try {
+      if (!fs.existsSync(base)) return lights;
+      for (const target of fs.readdirSync(base, { withFileTypes: true })) {
+        if (!target.isDirectory()) continue;
+        const dir = path.join(base, target.name);
+        let newest = null;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+          const file = path.join(dir, entry.name);
+          const info = stat(file);
+          if (!info) continue;
+          if (!newest || Number(info.mtimeMs) > Number(newest.info.mtimeMs)) newest = { file, info };
+        }
+        if (!newest) continue;
+        let state = 'stale';
+        try {
+          const cached = JSON.parse(fs.readFileSync(newest.file, 'utf8').replace(/^\uFEFF/, ''));
+          const data = cached?.data || {};
+          const gpus = Array.isArray(data?.gpu?.gpus) ? data.gpu.gpus : [];
+          const busy = gpus.some(gpu => Number(gpu?.utilization_percent) > 5);
+          const age = now - Number(newest.info.mtimeMs);
+          if (age <= REMOTE_LIGHT_STALE_MS) state = busy ? 'busy' : 'idle';
+          else state = 'stale';
+        } catch {
+          state = 'stale';
+        }
+        lights.push({ id: target.name, state });
+      }
+    } catch {
+      return lights;
+    }
+    return lights.sort((a, b) => a.id.localeCompare(b.id)).slice(0, 4);
+  }
+  pulse(task, run, now) {
+    const startedAt = run?.started_at || task?.started_at || '';
+    const startMs = timestamp(startedAt);
+    const running = ACTIVE.has(run?.state || task?.state) && run?.state !== 'queued' && task?.state !== 'queued';
+    const elapsedMs = startMs ? Math.max(0, now - startMs) : null;
+    const log = run?.log || task?.log || '';
+    const action = running ? this.actionHint(log, this.lang) : '';
+    const label = [running ? labelsFor(this.lang).running + (elapsedLabel(elapsedMs) || '—') : '', action].filter(Boolean).join(' · ');
+    return {
+      ...(running && elapsedMs !== null ? { elapsedMs } : {}),
+      ...(action ? { action } : {}),
+      ...(label ? { label } : {})
+    };
+  }
+  snapshot(discover = true) {
+    this.rawWarning = '';
+    if (discover) this.index();
+    this.rawWarning = this.indexWarning || '';
+    const now = (this.options.now || Date.now)();
+    if (!this.quotas || now - this.lastQuota > 60000) {
+      this.quotas = this.options.quota === false ? new Map() : readQuotas(this.root, now);
+      this.lastQuota = now;
+    }
+    const geminiEnabled = this.options.quota !== false;
+    if (geminiEnabled) this.gemini = observeGemini(this.geminiRoot, this.geminiCache, now, this.gemini);
+    const geminiActive = geminiEnabled && (
+      recentGeminiActivity(this.gemini.latestModifiedMs, now) || recentGeminiActivity(this.gemini.lastStepAt, now));
+    let health;
+    try {
+      this.sql = readTaskRows(this.sqlFile, this.sql);
+      this.sqlExtras = readTaskExtras(this.sqlFile, this.sqlExtras);
+      health = this.sql.state;
+    } catch (e) {
+      health = 'stale';
+      this.sqlError = e.message;
+    }
+    const notes = new Map(),
+      mirrors = new Map();
+    for (const file of this.notes) {
+      const data = this.readCached(file, false);
+      if (data?.task_id && data.source !== 'python') mirrors.set(data.task_id, { file, data });
+      if (data?.source === 'python' && data.raw_key && within(this.root, path.resolve(this.root,data.raw_key)))
+        notes.set(path.join(this.root,data.raw_key), {file,data});
+      if (data && SUMMARY_NAMES.has(path.basename(file))) notes.set(path.dirname(file), { file, data });
+    }
+    const tasks = [];
+    const runEvidence = new Map();
+    const rememberRun = (task, runId, pid) => {
+      if (!task.agent) return;
+      const key = task.task_id || task.group || task.id;
+      if (!runEvidence.has(key)) runEvidence.set(key, []);
+      runEvidence.get(key).push({
+        id: runId, agent: task.agent, source: task.source, state: task.state,
+        model: task.model, log: task.log, round: task.round,
+        started_at: task.started_at, pid
+      });
+    };
+    const sqlRows = new Map((this.sql?.rows || []).map((r) => [r.id, r]));
+    const liveSqlIds = new Set(sqlRows.keys());
+    for (const [id, { data }] of mirrors)
+      if (!sqlRows.has(id))
+        sqlRows.set(id, {
+          id,
+          agent: data.agent,
+          status: data.status,
+          title: data.title,
+          project_name: data.project,
+          updated_at: data.updated_at
+        });
+    for (const row of sqlRows.values()) {
+      const mirror = mirrors.get(row.id);
+      const mirrorFile = mirror?.file || (row.mirror_path && existing(this.root, row.mirror_path));
+      let changed = false;
+      try {
+        changed = JSON.parse(row.changed_files_json || '[]').length > 0;
+      } catch {
+        /* old schema */
+      }
+      const logDir = path.join(this.root, '.agentdeck/state', 'tasks');
+      const key = agentKey(row.agent);
+      const task = {
+        id: 'sl:' + row.id,
+        task_id: row.id,
+        source: 'database',
+        agent: key,
+        code: taskCode(mirror?.data.code, mirrorFile, this.numbering),
+        title: firstLine(row.title || row.prompt || row.id),
+        sender: row.caller_agent || mirror?.data.sender,
+        parentId: row.parent_id,
+        project: row.project_name || mirror?.data.project,
+        reviewer: mirror?.data.reviewer_agent,
+        collaborator: mirror?.data.collaborator_agent,
+        collaborationId: mirror?.data.collaboration_id,
+        coordinationState: mirror?.data.collaboration_state,
+        state: supervisorState(row.status, row.worker_pid),
+        review: mirror?.data.review_status,
+        checkpoint: row.conversation_closed_at ? 'closed' : undefined,
+        updated: row.updated_at || row.finished_at,
+        started_at: row.started_at || null,
+        senderAgent: row.caller_agent || null,
+        mirror:
+          mirrorFile && within(this.root, mirrorFile) ? slash(path.relative(this.root, mirrorFile)) : null,
+        log: logPath(this.root, logDir, row.log_path, row.id + '.log'),
+        dismissed: Boolean(row.dismissed_at),
+        noCard: Boolean(row.no_card),
+        reworkOf: row.rework_of || null,
+        changed
+      };
+      if (key === 'gemini') {
+        const observed = task.state === 'queued' ? '' :
+          modelId(row.observed_model) || this.modelHint(task.log, key, row.started_at);
+        task.model = observed || modelId(row.model_override) || modelId(row.model);
+      }
+      tasks.push(task);
+      // A detached Markdown mirror can be used for navigation, but it has no live worker.
+      if (liveSqlIds.has(row.id)) rememberRun(task, task.id, row.worker_pid);
+    }
+    const groups = new Map();
+    for (const file of this.runs) {
+      const r = this.readCached(file, true);
+      if (!r?.run_id || !r.agent) continue;
+      const rel = path.relative(this.raw, path.dirname(file));
+      if (![...AREAS, 'by-id'].includes(rel.split(path.sep)[0])) continue;
+      if (!groups.has(rel)) groups.set(rel, []);
+      groups.get(rel).push({ r, file });
+    }
+    for (const [rel, items] of groups) {
+      const dir = path.join(this.root, rel),
+        note = notes.get(dir);
+      const meta = note?.data || {};
+      items.sort(
+        (a, b) =>
+          Number(b.r.round) - Number(a.r.round) || timestamp(b.r.started_at) - timestamp(a.r.started_at)
+      );
+      const active = items.filter((x) => ACTIVE.has(x.r.state));
+      const shown = active.length ? active : items.slice(0, 1);
+      for (const { r, file } of shown) {
+        const key = agentKey(r.agent);
+        const rawDir = path.dirname(file);
+        const state = supervisorState(r.state, r.pid);
+        const t = {
+          id: 'py:' + r.run_id,
+          task_id: meta.task_id || r.task_id || null,
+          group: 'py:' + slash(rel),
+          source: 'python',
+          agent: key,
+          model: r.model || '',
+          sender: r.sender || '',
+          project: meta.project || r.project,
+          reviewer: meta.reviewer_agent || r.reviewer_agent,
+          collaborator: meta.collaborator_agent || r.collaborator_agent,
+          collaborationId: meta.collaboration_id || r.collaboration_id,
+          coordinationState: meta.collaboration_state || r.collaboration_state,
+          code: taskCode(meta.code, note?.file, this.numbering),
+          title: meta.title || path.basename(dir),
+          round: r.round,
+          state,
+          checkpoint: meta.status,
+          review: meta.review_status,
+          started_at: r.started_at || null,
+          card: note?.data.source === 'python' ? slash(path.relative(this.root, note.file)) : null,
+          updated: r.finished_at || r.recovered_at || r.started_at,
+          summary: note ? slash(path.relative(this.root, note.file)) : null,
+          transcript: notePath(this.root, dir, r.transcript, ['交互记录.md', 'Transcript.md']),
+          log: logPath(this.root, rawDir, r.raw_log, path.basename(file, '.run.json') + '.jsonl')
+        };
+        if (key === 'gemini') {
+          t.model = this.modelHint(t.log, key) || modelId(t.model);
+        } else if (!t.model && key === 'claude') {
+          t.model = this.modelHint(t.log, key);
+        }
+        rememberRun(t, t.id, r.pid);
+        const linked = t.task_id && tasks.find(x => x.task_id === t.task_id);
+        if (!linked) {
+          tasks.push(t);
+          continue;
+        }
+        const id = linked.id;
+        const card = t.card || linked.card || linked.mirror || t.summary;
+        for (const field of ['code', 'sender', 'parentId', 'project', 'reviewer', 'collaborator', 'collaborationId', 'coordinationState'])
+          t[field] ||= linked[field];
+        const pythonActive = ACTIVE.has(t.state), previousActive = ACTIVE.has(linked.state);
+        if (pythonActive !== previousActive ? pythonActive : timestamp(t.updated) >= timestamp(linked.updated)) {
+          Object.assign(linked, t, { id, card });
+        } else {
+          linked.card = card;
+          linked.summary ||= t.summary;
+          linked.transcript ||= t.transcript;
+          linked.checkpoint ??= t.checkpoint;
+          linked.review ??= t.review;
+          linked.log ||= t.log;
+          for (const field of ['code', 'sender', 'project', 'reviewer', 'collaborator', 'collaborationId', 'coordinationState'])
+            linked[field] ||= t[field];
+        }
+      }
+    }
+    // A historical stream identifies its worker, but does not prove a live process.
+    for (const [dir, { file, data }] of notes) {
+      const rel = path.relative(this.root, dir);
+      if (groups.has(rel)) continue;
+      const linked = data.task_id && tasks.find(task => task.task_id === data.task_id);
+      if (linked) {
+        linked.card ||= slash(path.relative(this.root, file));
+        linked.code ||= taskCode(data.code, file, this.numbering);
+        linked.review ??= data.review_status;
+        linked.checkpoint ??= data.status;
+        continue;
+      }
+      const legacy = this.legacy.get(rel);
+      const cardAgent = data.source === 'python' ? knownRole(data.agent) : '';
+      tasks.push({
+        id: 'note:' + slash(rel),
+        task_id: data.task_id || null,
+        source: 'checkpoint',
+        agent: cardAgent || legacy?.agent || agentKey(data.agent),
+        code: taskCode(data.code, file, this.numbering),
+        title: data.title || path.basename(dir),
+        round: legacy?.round,
+        project: data.project,
+        reviewer: data.reviewer_agent,
+        sender: data.sender,
+        coordinationState: data.collaboration_state,
+        state: data.status === 'in_progress' && !cardAgent ? 'awaiting_round' : data.status,
+        checkpoint: data.status,
+        review: data.review_status,
+        updated: data.updated_at,
+        card: data.source === 'python' ? slash(path.relative(this.root, file)) : null,
+        summary: slash(path.relative(this.root, file)),
+        transcript: notePath(this.root, dir, null, ['交互记录.md', 'Transcript.md']),
+        log: legacy ? slash(path.relative(this.root, legacy.file)) : null
+      });
+    }
+    tasks.sort((a, b) => timestamp(b.updated) - timestamp(a.updated) || a.id.localeCompare(b.id));
+    // Stale no_card slices: a subagent slice without its own card belongs to a
+    // parent controller. Retired parents, superseded rework targets and retried
+    // siblings must not keep showing up as 需处理 / 待复核 noise.
+    const byTaskId = new Map();
+    for (const task of tasks) if (task.task_id && !byTaskId.has(task.task_id)) byTaskId.set(task.task_id, task);
+    const reworkTargets = new Set(tasks.map(task => task.reworkOf).filter(Boolean));
+    const RETIRED = new Set(['closed', 'completed', 'cancelled', 'deferred', 'dismissed']);
+    const FRESH_SIBLING = new Set(['running', 'queued', 'completed']);
+    const staleNoCard = new Set();
+    for (const task of tasks) {
+      if (!task.noCard) continue;
+      const parent = task.parentId ? byTaskId.get(task.parentId) : null;
+      if (parent && (RETIRED.has(parent.state) || RETIRED.has(parent.checkpoint))) {
+        staleNoCard.add(task);
+        continue;
+      }
+      if (task.task_id && reworkTargets.has(task.task_id)) {
+        staleNoCard.add(task);
+        continue;
+      }
+      if (ISSUES.has(task.state)) {
+        const updated = timestamp(task.updated);
+        const newer = tasks.some(other => {
+          if (other === task || !other.noCard || other.agent !== task.agent) return false;
+          if ((other.parentId || null) !== (task.parentId || null)) return false;
+          if (!FRESH_SIBLING.has(other.state)) return false;
+          const otherUpdated = timestamp(other.updated);
+          if (otherUpdated !== updated) return otherUpdated > updated;
+          return Boolean(task.task_id && other.task_id && other.task_id > task.task_id);
+        });
+        if (newer) staleNoCard.add(task);
+      }
+    }
+    for (const task of tasks) {
+      if (staleNoCard.has(task)) {
+        task.mode = null;
+        task.stale = true;
+      } else {
+        task.mode = displayMode(task, now);
+      }
+      task.card ||= task.mirror || task.summary || null;
+      task.interactionAnchor = interactionAnchor(this.root, task.card, this.anchorHints, this.lang);
+      const records = runEvidence.get(task.task_id || task.group || task.id) || [];
+      const live = records.filter(r => ACTIVE.has(r.state));
+      const python = live.filter(r => r.source === 'python');
+      // A SQL row and Python manifest can report the same assignment. A live SQL
+      // sibling needs distinct process evidence when Python also owns this task.
+      task.runs = live.filter(r => r.source === 'python' || !python.length ||
+        (Number.isSafeInteger(r.pid) && r.pid > 0 &&
+          python.every(p => p.agent !== r.agent && Number.isSafeInteger(p.pid) && p.pid !== r.pid)));
+      task.runs = task.runs.map(({ pid, ...run }) => run);
+      // Closed work must never surface as an active card, even when a stale manifest says otherwise.
+      if (!isCurrent(task)) {
+        task.pulse = null;
+        continue;
+      }
+      const pulse = this.pulse(task, task.runs[0] || { state: task.state, log: task.log }, now);
+      if (pulse.label) task.pulse = pulse;
+    }
+    const remoteLights = this.remoteLights(now);
+    const current = tasks.filter(task => isCurrent(task) && !staleNoCard.has(task));
+    const taskById = new Map(tasks.map(task => [task.id, task]));
+    const { meetings, coachingList, involvement } = coordination(current);
+    const unknown = { state: 'unknown' };
+    const knownProjects = [...new Set(tasks.map(task => task.project).filter(Boolean))].sort();
+
+    const actors = ROSTER.map(([agent, name]) => {
+      const labels = labelsFor(this.lang);
+      const mine = tasks.filter(t => t.agent === agent || t.runs.some(r => r.agent === agent));
+      const meeting = meetings.get(agent);
+      const coaching = coachingList.get(agent) || [];
+      const guided = new Set(coaching.map(task => task.id));
+      const coachingTargets = ROSTER.map(([role]) => role).filter(role => role !== agent &&
+        coaching.some(task => task.runs.some(run => run.agent === role && ACTIVE.has(run.state))));
+      const { activeTasks, workload } = actorTasks(agent, current, guided, involvement.get(agent));
+      const selfManagedWork = activeTasks.some(task => isSelfManagedWork(task) && task.mode === 'work');
+      const localWork = agent === 'gemini' && geminiActive && !meeting && !workload.parallel && !selfManagedWork;
+      const ownActive = activeTasks.find(task => task.role === 'executor');
+      const own = ownActive || mine.find(t => !t.stale && isCurrent(t) && t.mode) ||
+        mine.find(t => !t.stale && t.card) || mine.find(t => !t.stale) || mine[0];
+      const task = localWork ? null : meeting?.task || taskById.get(activeTasks[0]?.id) || own || null;
+      const activeModel = ownActive?.status === 'awaiting' ? '' : ownActive?.model;
+      const quota = this.quotas.get(agent) || unknown;
+      const mode = (meeting && (meeting.kind === 'joint' ? 'work' : meeting.kind)) ||
+        ((workload.running || workload.coaching) && 'work') || (workload.queued && 'queued') ||
+        (activeTasks.some(task => task.attention === 'needs') && 'needs') ||
+        (activeTasks[0]?.status === 'paused' && 'paused') || (selfManagedWork && 'work') ||
+        (['low', 'depleted'].includes(quota.state) ? 'tired' : health === 'stale' || this.rawWarning ? 'unknown' : 'idle');
+      const related = new Map(activeTasks.map(task => [task.id, taskById.get(task.id)]));
+      for (const t of mine) related.set(t.id, t);
+      const ownPulse = activeTasks.find(task => task.pulse)?.pulse || null;
+      return {
+        key: agent, agent, name, mode,
+        zone: meeting ? 'meeting' : workload.parallel || selfManagedWork ? 'work' : 'lounge',
+        meeting: meeting ? { id: meeting.id, kind: meeting.kind } : null,
+        skin: agent,
+        label: meeting?.kind === 'joint' ? labels.joint :
+          meeting?.kind === 'needs' ? labels.needsHelp : workload.coaching && !workload.running ? labels.coaching :
+          mode === 'tired' && quota.state === 'depleted' ? labels.quotaOut : (labels[mode] || labels.unknown),
+        ...(activeModel ? { model: activeModel } : {}),
+        ...(ownPulse ? { pulse: ownPulse } : {}),
+        ...(remoteLights ? { remoteLights } : {}),
+        task, tasks: [...related.values()], activeTasks, workload, coachingTargets,
+        ...(agent === 'gemini' && geminiEnabled ? { activity: this.gemini.report, localWork } : {}),
+        quota
+      };
+    });
+    // Every Python manifest under .agentdeck/raw counts, including standalone
+    // runs without a card (matching telemetry.ts), not only card-linked dirs.
+    const projectByTaskId = new Map();
+    const usableProject = (value) => {
+      const s = typeof value === 'string' ? value.trim() : '';
+      return !s || ['null', 'none', 'undefined', '~'].includes(s.toLowerCase()) ? '' : s;
+    };
+    for (const [, entry] of notes) {
+      const id = entry?.data?.task_id, project = usableProject(entry?.data?.project);
+      if (id && project) projectByTaskId.set(id, project);
+    }
+    for (const [id, entry] of mirrors) {
+      const project = usableProject(entry?.data?.project);
+      if (project) projectByTaskId.set(id, project);
+    }
+    const rawRunsForTelemetry = [];
+    for (const file of this.runs) {
+      const runObj = this.readCached(file, true);
+      if (!runObj || typeof runObj !== 'object') continue;
+      const sMs = Date.parse(runObj.started_at || '');
+      const fMs = Date.parse(runObj.finished_at || '');
+      const taskId = typeof runObj.task_id === 'string' ? runObj.task_id.trim() : '';
+      rawRunsForTelemetry.push({
+        ...runObj,
+        project: projectByTaskId.get(taskId) || runObj.project_name || runObj.project || '',
+        duration_sec: Number.isFinite(sMs) && Number.isFinite(fMs) && fMs >= sMs ? (fMs - sMs) / 1000 : null,
+      });
+    }
+    const telemetry = buildTelemetryPayload(
+      this.sqlExtras?.rows || {}, sqlRows, rawRunsForTelemetry, now, this.lang, this.numbering);
+    const pendingAlerts = buildPendingAlerts(this.sqlExtras?.rows || {}, sqlRows, this.lang);
+    return {
+      actors,
+      tasks,
+      projects: knownProjects,
+      lang: this.lang,
+      remoteLights,
+      telemetry,
+      pendingAlerts,
+      health: {
+        sql: health,
+        sqlError: health === 'stale' ? this.sqlError : '',
+        raw: this.rawWarning ? 'stale' : 'ok',
+        rawError: this.rawWarning
+      }
+    };
+  }
+  start(send) {
+    this.send = send;
+    const refresh = (discover) => {
+      if (this.closed) return;
+      try {
+        this.latest = this.snapshot(discover);
+        send(this.latest);
+      } catch (e) {
+        this.options.onError?.(e.message);
+      }
+    };
+    const watch = () => {
+      for (const [dir, recursive] of [
+        [this.raw, true],
+        [path.dirname(this.sqlFile), false],
+        ...AREAS.map((a) => [path.join(this.root, a), true])
+      ]) {
+        if (this.watchers.has(dir) || !fs.existsSync(dir)) continue;
+        try {
+          const watcher = fs.watch(dir, { recursive }, (event, name) => {
+            if (
+              !name ||
+              /\.run\.json$|(?:^|[\\/])agentdeck\.db(?:-wal|-journal)?$|(?:^|[\\/])remote-heartbeat\.json$|\.md$/i.test(String(name)) ||
+              (event === 'rename' && !path.extname(String(name)))
+            ) {
+              if (!this.debounce)
+                this.debounce = setTimeout(() => {
+                  this.debounce = null;
+                  refresh(true);
+                }, 250);
+            }
+          });
+          watcher.on('error', () => {
+            watcher.close();
+            this.watchers.delete(dir);
+          });
+          this.watchers.set(dir, watcher);
+        } catch {
+          /* the periodic scan covers unavailable watchers */
+        }
+      }
+    };
+    watch();
+    refresh(true);
+    this.active = setInterval(() => refresh(false), 2000);
+    this.rescan = setInterval(() => {
+      watch();
+      refresh(true);
+    }, 30000);
+  }
+  close() {
+    this.closed = true;
+    clearTimeout(this.debounce);
+    clearInterval(this.active);
+    clearInterval(this.rescan);
+    this.debounce = this.active = this.rescan = null;
+    for (const w of this.watchers.values()) w.close();
+    this.watchers.clear();
+    this.cache.clear();
+    this.modelHints.clear();
+    this.send = null;
+  }
+}
+
+class LogTail {
+  constructor(root, relative) {
+    this.root = fs.realpathSync(root);
+    const dir = relative?.startsWith('.agentdeck/raw/')
+      ? '.agentdeck/raw'
+      : relative?.startsWith('.agentdeck/state/tasks/')
+        ? '.agentdeck/state/tasks'
+        : null;
+    if (!dir || !/\.(jsonl|log)$/i.test(relative)) throw Error('日志路径无效');
+    this.base = path.join(this.root, dir);
+    this.file = path.resolve(this.root, relative);
+    this.decoder = new StringDecoder('utf8');
+    this.offset = 0;
+    this.anchor = Buffer.alloc(0);
+  }
+  read() {
+    if (!existing(this.base, this.file)) return { text: '', reset: false };
+    const s = stat(this.file),
+      size = Number(s.size),
+      id = String(s.dev) + '/' + s.ino;
+    let reset = this.id !== id || size < this.offset;
+    if (!reset && this.anchor.length)
+      reset = !this.anchor.equals(readRange(this.file, this.offset - this.anchor.length, this.anchor.length));
+    const skipped = size - (reset ? 0 : this.offset) > TAIL;
+    if (reset || skipped) {
+      this.decoder = new StringDecoder('utf8');
+      this.offset = Math.max(0, size - TAIL);
+    }
+    let bytes = readRange(this.file, this.offset, Math.min(TAIL, size - this.offset));
+    this.offset += bytes.length;
+    this.id = id;
+    this.anchor = readRange(this.file, Math.max(0, this.offset - 48), Math.min(48, this.offset));
+    if (skipped) {
+      let i = 0;
+      while (i < bytes.length && (bytes[i] & 0xc0) === 0x80) i++;
+      bytes = bytes.subarray(i);
+    }
+    return { text: this.decoder.write(bytes), reset: reset || skipped };
+  }
+}
+
+function serveReader(port, root, options) {
+  const store = new OfficeStore(root, { ...options, onError: (message) => port.postMessage({ type: 'error', message }) });
+  let tail = null,
+    timer = null,
+    token = 0;
+  const readTail = () => {
+    if (!tail) return;
+    try {
+      const chunk = tail.read();
+      if (chunk.text || chunk.reset) port.postMessage({ type: 'tail', token, ...chunk });
+    } catch (e) {
+      port.postMessage({ type: 'tailError', token, message: e.message });
+    }
+  };
+  port.onmessage = ({ data: msg }) => {
+    if (msg.type === 'refreshSnapshot') {
+      if (!store.closed) {
+        store.quotas = null;
+        port.postMessage({ type: 'snapshot', snapshot: store.snapshot(false) });
+      }
+      return;
+    }
+    if (msg.type === 'tail' || msg.type === 'close') {
+      clearInterval(timer);
+      timer = null;
+      tail = null;
+      token = msg.token;
+      if (msg.type === 'close') {
+        store.close();
+        port.postMessage({
+          type: 'closed',
+          watchers: store.watchers.size,
+          pollers: [store.active, store.rescan, store.debounce, timer].filter(Boolean).length
+        });
+        port.close();
+        return;
+      }
+      if (msg.file) {
+        try {
+          tail = new LogTail(store.root, msg.file);
+          readTail();
+          timer = setInterval(readTail, 350);
+        } catch (e) {
+          port.postMessage({ type: 'tailError', token, message: e.message });
+        }
+      }
+    }
+  };
+  store.start((snapshot) => port.postMessage({ type: 'snapshot', snapshot }));
+}
+module.exports = {
+  OfficeStore,
+  LogTail,
+  readTaskRows,
+  geminiActivity,
+  readQuotas,
+  displayMode,
+  detectLang,
+  logActionLabel,
+  elapsedLabel,
+  serveReader,
+  TAIL,
+  MODE
+};

@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "description": "Single shared status contract. Read by TS (agentdeck/src/core/status-contract.ts), Python (agent_dispatch.py) and JS (agentdeck-office reader.cjs). Do not duplicate these sets elsewhere.",
+  "card": {
+    "statuses": ["open", "in_progress", "async", "deferred", "blocked", "completed", "closed", "cancelled"],
+    "labels": {
+      "open": "○ 待开始",
+      "in_progress": "● 进行中",
+      "async": "⟳ 外部运行中",
+      "deferred": "⏸ 暂缓/待拍板",
+      "blocked": "▲ 阻塞告警",
+      "completed": "✓ 待验收",
+      "closed": "✔ 已结案",
+      "cancelled": "✕ 已取消"
+    },
+    "aliases": {
+      "pending": "open",
+      "todo": "open",
+      "queued": "open",
+      "running": "in_progress",
+      "paused": "deferred",
+      "needs_reassignment": "blocked"
+    },
+    "active": ["open", "in_progress", "async", "deferred", "blocked"],
+    "terminal": ["closed", "cancelled"],
+    "alert": ["blocked", "failed", "orphaned", "needs_reassignment"],
+    "recentClosed": ["closed", "completed", "cancelled"],
+    "claimRefused": ["cancelled", "closed", "completed", "failed"],
+    "runRefused": ["cancelled", "closed"]
+  },
+  "task": {
+    "persisted": ["queued", "running", "async", "deferred", "blocked", "completed", "failed", "cancelled", "needs_reassignment", "paused", "closed", "orphaned"],
+    "terminal": ["completed", "failed", "cancelled", "closed", "needs_reassignment", "paused", "orphaned"],
+    "persistedTerminal": ["completed", "failed", "cancelled", "closed"],
+    "stoppable": ["queued", "running", "async", "blocked", "deferred", "needs_reassignment"],
+    "pausable": ["queued", "running"]
+  }
+}

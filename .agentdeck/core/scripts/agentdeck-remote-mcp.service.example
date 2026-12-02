@@ -1,0 +1,24 @@
+# Systemd unit template for Deck Core Remote MCP (Linux)
+# Copy to ~/.config/systemd/user/agentdeck-remote-mcp.service (or /etc/systemd/system/)
+# Replace <PLACEHOLDERS> and store AGENTDECK_REMOTE_SECRET in the EnvironmentFile (chmod 600).
+
+[Unit]
+Description=Deck Core Remote MCP Server (read-only)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=<PROJECT_ROOT>
+EnvironmentFile=<PATH_TO_ENV_FILE>
+ExecStart=<NODE_BIN> <AGENTDECK_ROOT>/bin/agentdeck.mjs remote-mcp \
+  --host 127.0.0.1 \
+  --port 3847 \
+  --project-root <PROJECT_ROOT> \
+  --obsidian-dir <OBSIDIAN_DIR> \
+  --log-file <PROJECT_ROOT>/.agentdeck/state/remote-mcp.log \
+  --pid-file <PROJECT_ROOT>/.agentdeck/state/remote-mcp.pid
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

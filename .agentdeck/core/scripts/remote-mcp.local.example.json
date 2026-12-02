@@ -1,0 +1,9 @@
+{
+  "host": "127.0.0.1",
+  "port": 3847,
+  "agent": "gemini-web",
+  "obsidianDir": ".",
+  "allowedRoots": [],
+  "logFile": ".agentdeck/state/remote-mcp.log",
+  "pidFile": ".agentdeck/state/remote-mcp.pid"
+}

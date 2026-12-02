@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd user agent template for Deck Core Remote MCP (macOS) -->
+<!-- Copy to ~/Library/LaunchAgents/com.agentdeck.remote-mcp.plist and replace <PLACEHOLDERS> -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentdeck.remote-mcp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string><NODE_BIN></string>
+    <string><AGENTDECK_ROOT>/bin/agentdeck.mjs</string>
+    <string>remote-mcp</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>3847</string>
+    <string>--project-root</string>
+    <string><PROJECT_ROOT></string>
+    <string>--obsidian-dir</string>
+    <string><OBSIDIAN_DIR></string>
+    <string>--log-file</string>
+    <string><PROJECT_ROOT>/.agentdeck/state/remote-mcp.log</string>
+    <string>--pid-file</string>
+    <string><PROJECT_ROOT>/.agentdeck/state/remote-mcp.pid</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string><PROJECT_ROOT></string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AGENTDECK_REMOTE_SECRET</key>
+    <string>REPLACE_WITH_MIN_24_CHAR_SECRET</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string><PROJECT_ROOT>/.agentdeck/state/remote-mcp.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string><PROJECT_ROOT>/.agentdeck/state/remote-mcp.stderr.log</string>
+</dict>
+</plist>

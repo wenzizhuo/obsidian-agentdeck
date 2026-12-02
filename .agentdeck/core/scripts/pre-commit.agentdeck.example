@@ -1,0 +1,13 @@
+#!/bin/sh
+# Optional pre-commit hook example for Deck Core card-policy audit.
+# Copy to .git/hooks/pre-commit (chmod +x) if you want commit-time checks.
+
+if command -v node >/dev/null 2>&1; then
+  AGENTDECK_BIN="./.agentdeck/core/bin/agentdeck.mjs"
+  if [ ! -f "$AGENTDECK_BIN" ]; then
+    AGENTDECK_BIN="./bin/agentdeck.mjs"
+  fi
+  if [ -f "$AGENTDECK_BIN" ]; then
+    node "$AGENTDECK_BIN" audit-untracked || exit 1
+  fi
+fi

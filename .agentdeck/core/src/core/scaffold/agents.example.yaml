@@ -1,0 +1,294 @@
+# AgentDeck adapter reference (schema version 1)
+# Copy this file to agents.local.yaml to configure your installation.
+# AGENTDECK_AGENTS_CONFIG selects an explicit file. Otherwise AgentDeck loads
+# agents.local.yaml, agents.yaml, then agents.example.yaml in the state directory.
+# Each file is a complete registry. Only one file is loaded.
+#
+# run/resume.args form argv arrays, with {prompt} and {session} substituted.
+# {scopeArgs}, {modelArgs}, {mcpArgs}, and {permissionArgs} expand into separate
+# arguments. Scope templates can interpolate {scopeRoot}, {scopeExtraDir},
+# or {scopePattern}. permissions can set arguments for each task permission.
+# modelFlags and modelEnv specify how a selected value reaches the adapter.
+# dispatch.run/resume configure the Python dispatch CLI's stdin-based launch.
+# jsonInput requests a JSON user event. nonGitArgs handles non-Git launches.
+# Relative sessionWorkspace paths resolve against the hub directory.
+#
+# Optional settings within an agent entry:
+#   modelAliases: {quick: example-small, review: example-large}
+#   modelDefaults: {model: quick}
+#   tiers:
+#     fast: {model: quick}
+#     balanced: {model: review, effort: standard}
+#     strong: {model: review, effort: extended}
+#   usage: {file: usage/example.json, threshold: 7}
+# Use model IDs and effort values accepted by your CLI. With no model or effort
+# selected in this registry, the CLI uses its own settings.
+# Usage files are relative to the state directory. An external reporter writes
+# {"observedAt":"2030-01-01T12:00:00Z","windows":[{"name":"session","remainingPercent":75,"resetsAt":"2030-01-01T17:00:00Z"}]}.
+# A missing or stale reading is reported as unknown. The threshold is optional.
+version: 1
+agents:
+  antigravity:
+    dispatch:
+      run:
+      - --print=
+      - --input-format
+      - stream-json
+      - --output-format
+      - stream-json
+      - '{directPermissions}'
+      - '{modelArgs}'
+      - '{effortArgs}'
+      resume:
+      - --print=
+      - --input-format
+      - stream-json
+      - --output-format
+      - stream-json
+      - '{directPermissions}'
+      - --conversation
+      - '{session}'
+      - '{modelArgs}'
+      - '{effortArgs}'
+      permissions:
+        read-only:
+        - --mode
+        - plan
+        workspace-write:
+        - --mode
+        - accept-edits
+        danger-full-access:
+        - --mode
+        - auto
+        - --dangerously-skip-permissions
+      jsonInput: true
+    displayName: Antigravity CLI
+    command: agy
+    run:
+      args:
+      - -p
+      - '{prompt}'
+      - --output-format
+      - json
+      - '{permissionArgs}'
+      - '{modelArgs}'
+    resume:
+      args:
+      - -p
+      - '{prompt}'
+      - --conversation
+      - '{session}'
+      - --output-format
+      - json
+      - '{permissionArgs}'
+      - '{modelArgs}'
+    workerNotes:
+    - Terminal commands are not available in this headless run, and a refused command ends your turn immediately. Do not run
+      git, tests, or any other terminal command; use only your file view/edit tools and Deck Core tools. Run approved checks
+      (tests, typecheck, lint) with Deck Core's run_check tool (call it without a name to list them), and say which checks
+      you could not run.
+    - Only read and edit files inside your own workspace folder. Reading anything outside it (for example the main project
+      folder or its .git directory) is refused, and a refused action ends your turn immediately. Start from the files named
+      in the request and make the change before exploring further.
+    modelFlags:
+      model:
+      - --model
+      - '{value}'
+      effort:
+      - --effort
+      - '{value}'
+    output: antigravity-json
+    instructionsFile: AGENTS.md
+    permissions:
+      read-only:
+      - --mode
+      - plan
+      workspace-write:
+      - --mode
+      - accept-edits
+  codex:
+    dispatch:
+      run:
+      - exec
+      - --json
+      - -C
+      - '{cwd}'
+      - -s
+      - '{sandbox}'
+      - -o
+      - '{lastMessage}'
+      - '{gitArgs}'
+      - '{modelArgs}'
+      - -c
+      - service_tier="{serviceTier}"
+      - '{effortArgs}'
+      - '-'
+      resume:
+      - exec
+      - resume
+      - '{session}'
+      - -c
+      - sandbox_mode="{sandbox}"
+      - --json
+      - -o
+      - '{lastMessage}'
+      - '{gitArgs}'
+      - '{modelArgs}'
+      - -c
+      - service_tier="{serviceTier}"
+      - '{effortArgs}'
+      - '-'
+      nonGitArgs:
+      - --skip-git-repo-check
+    displayName: Codex
+    command: codex
+    run:
+      args:
+      - exec
+      - '{permissionArgs}'
+      - -c
+      - service_tier="default"
+      - --json
+      - --skip-git-repo-check
+      - '{scopeArgs}'
+      - '{modelArgs}'
+      - '{mcpArgs}'
+      - '--'
+      - '{prompt}'
+    resume:
+      args:
+      - exec
+      - '{permissionArgs}'
+      - -c
+      - service_tier="default"
+      - '{scopeArgs}'
+      - '{modelArgs}'
+      - resume
+      - '{mcpArgs}'
+      - --json
+      - '{session}'
+      - '--'
+      - '{prompt}'
+    scope:
+      scoped:
+      - --cd
+      - '{scopeRoot}'
+      - --add-dir={scopeExtraDir}
+      - -c
+      - sandbox_workspace_write.exclude_tmpdir_env_var=true
+      - -c
+      - sandbox_workspace_write.exclude_slash_tmp=true
+    modelFlags:
+      model:
+      - -m
+      - '{value}'
+      effort:
+      - -c
+      - model_reasoning_effort="{value}"
+    output: codex-jsonl
+    instructionsFile: AGENTS.md
+    permissions:
+      read-only:
+      - -s
+      - read-only
+      workspace-write:
+      - -s
+      - workspace-write
+  claude:
+    dispatch:
+      run:
+      - -p
+      - --output-format
+      - stream-json
+      - --verbose
+      - --session-id
+      - '{newSession}'
+      - --permission-mode
+      - '{permissionMode}'
+      - '{modelArgs}'
+      - '{effortArgs}'
+      resume:
+      - -p
+      - --output-format
+      - stream-json
+      - --verbose
+      - --resume
+      - '{session}'
+      - --permission-mode
+      - '{permissionMode}'
+      - '{modelArgs}'
+      - '{effortArgs}'
+    displayName: Claude Code
+    command: claude
+    run:
+      args:
+      - -p
+      - '{prompt}'
+      - --output-format
+      - json
+      - '{scopeArgs}'
+      - '{permissionArgs}'
+      - '{modelArgs}'
+      - '{mcpArgs}'
+      - --allowedTools
+      - mcp__agentdeck__context_map,mcp__agentdeck__read_chunk,mcp__agentdeck__update_chunk,mcp__agentdeck__search,mcp__agentdeck__claim,mcp__agentdeck__heartbeat,mcp__agentdeck__release,mcp__agentdeck__log_progress,mcp__agentdeck__status,mcp__agentdeck__wait,mcp__agentdeck__reply,mcp__agentdeck__cancel,mcp__agentdeck__usage,mcp__agentdeck__run_check,mcp__agentdeck__stage_command,mcp__agentdeck__list_commands,mcp__agentdeck__update_command
+    resume:
+      args:
+      - -p
+      - '{prompt}'
+      - --resume
+      - '{session}'
+      - --output-format
+      - json
+      - '{scopeArgs}'
+      - '{permissionArgs}'
+      - '{modelArgs}'
+      - '{mcpArgs}'
+      - --allowedTools
+      - mcp__agentdeck__context_map,mcp__agentdeck__read_chunk,mcp__agentdeck__update_chunk,mcp__agentdeck__search,mcp__agentdeck__claim,mcp__agentdeck__heartbeat,mcp__agentdeck__release,mcp__agentdeck__log_progress,mcp__agentdeck__status,mcp__agentdeck__wait,mcp__agentdeck__reply,mcp__agentdeck__cancel,mcp__agentdeck__usage,mcp__agentdeck__run_check,mcp__agentdeck__stage_command,mcp__agentdeck__list_commands,mcp__agentdeck__update_command
+    scope:
+      unscoped:
+      - --permission-mode
+      - acceptEdits
+      scoped:
+      - --permission-mode
+      - dontAsk
+      - --allowedTools
+      - Edit({scopePattern})
+      - Write({scopePattern})
+    modelFlags:
+      model:
+      - --model
+      - '{value}'
+      effort:
+      - --effort
+      - '{value}'
+    output: claude-json
+    instructionsFile: CLAUDE.md
+    permissions:
+      read-only:
+      - --permission-mode
+      - plan
+    mcpArgs:
+    - --mcp-config
+    - .mcp.json
+    - --strict-mcp-config
+  dsh:
+    displayName: DeepSeek Harness
+    command: dsh
+    run:
+      args:
+      - --json
+      - '{prompt}'
+    resume:
+      args:
+      - --json
+      - --session-id
+      - '{session}'
+      - '{prompt}'
+    modelEnv:
+      model: DSH_MODEL
+      effort: DSH_REASONING_EFFORT
+    output: dsh-jsonl
+    instructionsFile: AGENTS.md
+    permissionEnv: DSH_PERMISSION_MODE

@@ -1,0 +1,12 @@
+{
+  "projectParent": "/path/to/projects",
+  "roots": {
+    "Example Project": "/path/to/projects/Example Project"
+  },
+  "aliases": {
+    "EX": "Example Project"
+  },
+  "codes": {
+    "Example Project": "ex"
+  }
+}

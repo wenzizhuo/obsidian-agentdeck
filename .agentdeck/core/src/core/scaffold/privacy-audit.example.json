@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "customSensitiveTerms": [
+    "replace-with-private-host-alias",
+    "replace-with-owner-name",
+    "replace-with-private-project-dir"
+  ],
+  "allowPaths": [
+    "test/**",
+    ".agentdeck/state/*.example.json"
+  ],
+  "allowEntries": [
+    {
+      "path": "src/core/example.ts",
+      "rule": "personal-path",
+      "literal": "/home/example/workspace"
+    }
+  ]
+}

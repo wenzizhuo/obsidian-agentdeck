@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deck Core dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/office.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>Deck Core</h1>
+        <p id="project" class="muted">Loading…</p>
+      </div>
+    </div>
+    <nav class="views" aria-label="View">
+      <button id="view-office" class="view-tab" type="button" aria-pressed="true">Office</button>
+      <button id="view-details" class="view-tab" type="button" aria-pressed="false">Details</button>
+    </nav>
+    <div class="topbar-right">
+      <span id="live" class="live" role="status" aria-live="polite">Connecting…</span>
+      <button id="theme" class="ghost" type="button">Theme: system</button>
+    </div>
+  </header>
+
+  <main id="office-view" class="office" aria-label="Office">
+    <div class="office-stage">
+      <div class="office-world">
+        <canvas id="office-canvas" aria-label="Pixel-art office. Each employee is an agent; where they stand shows what they are doing." role="img"></canvas>
+        <div id="office-overlay" class="office-overlay"></div>
+        <div id="office-hud" class="office-hud" aria-label="Team summary"></div>
+      </div>
+      <div id="office-hotbar" class="office-hotbar" role="toolbar" aria-label="Employees and actions"></div>
+      <p class="office-legend muted">At a desk: working or paused · Review board: finished, ready for review · Meeting room: needs you · Lounge: free · Sofa: out of allowance</p>
+    </div>
+    <dialog id="office-dialog" class="office-dialog" aria-label="Details">
+      <div id="office-panel" class="office-panel" tabindex="-1"></div>
+    </dialog>
+    <div id="office-toasts" class="toasts"></div>
+  </main>
+
+  <main id="details-view" hidden>
+    <section id="kpis" class="kpis" aria-label="Summary"></section>
+
+    <section class="panel" aria-labelledby="agents-heading">
+      <div class="panel-head">
+        <h2 id="agents-heading">Agents</h2>
+        <p class="muted">Allowance left in each usage window. Deck Core hands off at or below the marker (7%).</p>
+      </div>
+      <div id="agents" class="agents"></div>
+    </section>
+
+    <div class="grid">
+      <section class="panel" aria-labelledby="tasks-heading">
+        <div class="panel-head">
+          <h2 id="tasks-heading">Tasks</h2>
+          <div id="filters" class="filters" role="group" aria-label="Show tasks"></div>
+        </div>
+        <div id="tasks" class="table-wrap"></div>
+        <div id="detail"></div>
+      </section>
+      <aside class="side">
+        <section class="panel" aria-labelledby="claims-heading">
+          <div class="panel-head"><h2 id="claims-heading">Claims</h2><span id="claims-count" class="muted"></span></div>
+          <ul id="claims" class="list scroll"></ul>
+        </section>
+        <section class="panel" aria-labelledby="notices-heading">
+          <div class="panel-head"><h2 id="notices-heading">Notices</h2></div>
+          <ul id="notices" class="list scroll"></ul>
+        </section>
+        <section class="panel" aria-labelledby="progress-heading">
+          <div class="panel-head"><h2 id="progress-heading">Progress notes</h2></div>
+          <ul id="progress" class="list scroll"></ul>
+        </section>
+      </aside>
+    </div>
+
+    <div class="grid two">
+      <section class="panel" aria-labelledby="usage-heading">
+        <div class="panel-head">
+          <h2 id="usage-heading">Tokens by agent</h2>
+          <button id="usage-toggle" class="ghost" type="button" aria-pressed="false">Show table</button>
+        </div>
+        <div id="usage"></div>
+      </section>
+      <section class="panel map" aria-labelledby="map-heading">
+        <div class="panel-head">
+          <h2 id="map-heading">Context map</h2>
+          <p class="muted">Which shared-context chunk covers which files.</p>
+        </div>
+        <div id="map"></div>
+      </section>
+    </div>
+  </main>
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

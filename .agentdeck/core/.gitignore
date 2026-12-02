@@ -1,0 +1,40 @@
+# Installed packages (restored with npm install)
+node_modules/
+
+# Generated build and test output
+dist/
+coverage/
+
+# Local logs and environment secrets
+*.log
+.env
+.env.*
+!.env.example
+
+# Phase 0's local shared notebook (context commit policy is still undecided)
+.sharelane/notes.txt
+.sharelane/journal/
+.sharelane/runs/
+.sharelane/tasks/
+.sharelane/later/
+.sharelane/sharelane.db
+.sharelane/sharelane.db-shm
+.sharelane/sharelane.db-wal
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+
+# Claude Code agent worktrees (temporary)
+.claude/worktrees/
+
+# Maintainers' private work log and audits (kept out of the public repository)
+/private/
+
+# ShareLane local runtime
+.claude/settings.local.json
+.sharelane/ONBOARDING.md
+.sharelane/remote-mcp.pid
+.sharelane/remote-mcp.log*
+*.local.json
+!*.example.json
