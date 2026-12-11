@@ -48,19 +48,26 @@ const BINARY_EXTENSIONS = new Set([
 ]);
 
 const LOCAL_FILE_PATTERN = /(?:^|\/)(?!remote-mcp\.local\.example\.json$)[^/]*\.local\.[^/]+$/i;
-const OBSIDIAN_WORKSPACE_PATTERN = /(?:^|\/)\.obsidian\/workspace\.json$/i;
+const OBSIDIAN_WORKSPACE_PATTERN = /(?:^|\/)\.obsidian\/workspace(?:-mobile)?\.json$/i;
+const DEMO_WORKSPACE_PATTERN = /^docs\/demo-vault\/(?:en|zh)\/\.obsidian\/workspace\.json$/;
 
 const TRACKED_FORBIDDEN_PATH_PATTERNS: RegExp[] = [
   LOCAL_FILE_PATTERN,
-  OBSIDIAN_WORKSPACE_PATTERN,
+  /^docs\/demo-vault\/(?:en|zh)\/(?:\.agentdeck\/|\.obsidian\/plugins\/)/i,
+  /(?:^|\/)\.obsidian\/plugins\/[^/]+\/data\.json$/i,
   /(?:^|\/)\.agenthub\/eval\//i,
   /\.(?:db|db-wal|db-shm|sqlite|sqlite3)$/i,
   /(?:^|\/)remote-audit\.jsonl$/i,
   /(?:^|\/)remote-heartbeat\.json$/i,
   /(?:^|\/)remote-mcp\.(?:pid|log(?:\.\d+)?)$/i,
   /(?:^|\/)\.env(?:\.(?!example$)[^/]+)?$/i,
-  /^(?:项目|其他任务|Projects|Inbox)\//i,
+  /^(?:项目|其他任务|Other Tasks|Projects|Inbox)\//i,
 ];
+
+function forbiddenPath(path: string): boolean {
+  if (OBSIDIAN_WORKSPACE_PATTERN.test(path)) return !DEMO_WORKSPACE_PATTERN.test(path);
+  return TRACKED_FORBIDDEN_PATH_PATTERNS.some(pattern => pattern.test(path));
+}
 
 const PERSONAL_PATH_PATTERNS: RegExp[] = [
   /[A-Za-z]:[\\/]+Users[\\/]+(?!(?:user|example|dev|demo|your[_-]?name|<[^>]+>)\b)[A-Za-z0-9._-]+/gi,
@@ -152,7 +159,7 @@ function collectReleaseFiles(root: string, counts: { skipped: number; unreadable
   const results = new Set<string>();
   const addFile = (full: string): void => {
     const rel = relative(root, full).replaceAll("\\", "/");
-    if (TRACKED_FORBIDDEN_PATH_PATTERNS.some(pattern => pattern.test(rel))) {
+    if (forbiddenPath(rel)) {
       counts.skipped += 1;
       return;
     }
@@ -176,7 +183,7 @@ function collectReleaseFiles(root: string, counts: { skipped: number; unreadable
       } else if (entry.isDirectory()) {
         const rel = relative(root, full).replaceAll("\\", "/");
         if (SKIP_DIRS.has(entry.name.toLowerCase()) ||
-            TRACKED_FORBIDDEN_PATH_PATTERNS.some(pattern => pattern.test(rel + "/"))) {
+            forbiddenPath(rel + "/")) {
           counts.skipped += 1;
         } else {
           walk(full);
@@ -197,6 +204,7 @@ function collectReleaseFiles(root: string, counts: { skipped: number; unreadable
       ".agentdeck/core/examples",
       ".agentdeck/core/test",
       ".obsidian/plugins/deck-office",
+      "docs",
       ".agentdeck/templates",
       ".agentdeck/commands",
       ".agentdeck/state/context",
@@ -217,6 +225,8 @@ function collectReleaseFiles(root: string, counts: { skipped: number; unreadable
       ".agentdeck/core/.gitignore",
       ".gitignore",
       "README.md",
+      "README_zh.md",
+      "CHANGELOG.md",
       "LICENSE",
       "THIRD_PARTY_NOTICES.md",
       "工作台.md",
@@ -308,7 +318,7 @@ export function runPrivacyAudit(options: {
       continue;
     }
 
-    if (mode === "git" && TRACKED_FORBIDDEN_PATH_PATTERNS.some((re) => re.test(relPath))) {
+    if (mode === "git" && forbiddenPath(relPath)) {
       findings.push({
         file: relPath,
         line: 1,

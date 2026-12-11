@@ -892,6 +892,7 @@ test('办公室保留短号，工位和详情弹窗可打开原卡与交互锚�
   class Plugin {
     async loadData() { return {}; }
     registerView(_type, create) { this.createView = create; }
+    registerMarkdownCodeBlockProcessor() {}
     addCommand() {}
     registerDomEvent() {}
     registerEvent() {}
@@ -902,7 +903,7 @@ test('办公室保留短号，工位和详情弹窗可打开原卡与交互锚�
   global.window = {};
   t.after(() => { if (previousWindow) global.window = previousWindow; else delete global.window; });
   Module._load = function (request, ...args) {
-    if (request === 'obsidian') return { Plugin, ItemView, TFile, FileSystemAdapter, setIcon() {} };
+    if (request === 'obsidian') return { Plugin, ItemView, TFile, FileSystemAdapter, MarkdownRenderChild: class {}, setIcon() {} };
     if (request === './office-canvas.js') return {
       loadAtlas: () => ({ready: Promise.resolve()}),
       portrait: doc => doc.createElement('canvas')
@@ -1528,7 +1529,8 @@ const CJK = /[\u4e00-\u9fff]/;
 function makeDoc() {
   const doc = {
     createElement(tag) { return makeElement(tag); },
-    createElementNS(_ns, tag) { return makeElement(tag); }
+    createElementNS(_ns, tag) { return makeElement(tag); },
+    defaultView: { addEventListener() {}, removeEventListener() {}, ResizeObserver: class { observe() {} disconnect() {} } }
   };
   function makeElement(tag) {
     const el = {
@@ -1538,7 +1540,12 @@ function makeDoc() {
       append(...items) { el.children.push(...items); },
       appendChild(item) { el.children.push(item); return item; },
       replaceChildren() { el.children.length = 0; },
-      setAttribute() {},
+      attributes: new Map(),
+      setAttribute(name, value) { el.attributes.set(name, String(value)); },
+      getAttribute(name) { return el.attributes.get(name); },
+      removeAttribute(name) { el.attributes.delete(name); },
+      removeEventListener() {},
+      contains() { return false; },
       addEventListener() {},
       getBoundingClientRect: () => ({ width: 300, left: 0 }),
       offsetWidth: 40, offsetHeight: 40, clientWidth: 300, clientHeight: 150,
@@ -1559,21 +1566,14 @@ function walkText(root) {
   return texts;
 }
 
-function renderTelemetryView(runs, mode = 'models', lang = 'en') {
+function renderTelemetryView(runs, lang = 'en') {
   const doc = makeDoc();
-  const file = path.join(__dirname, '../.obsidian/plugins/deck-office/main.js');
-  const obsidian = {
-    Plugin: class {}, ItemView: class {}, Notice: class {}, setIcon() {}, TFile: class {},
-    FileSystemAdapter: class {}
-  };
-  const TelemetryView = vm.runInNewContext(fs.readFileSync(file, 'utf8') + '\nTelemetryView;', {
-    module: { exports: {} },
-    require: id => id === 'obsidian' ? obsidian : require(id)
-  }, { filename: file });
-  const view = new TelemetryView({ app: {} }, { lang }, mode);
+  const { createTelemetryView } = require('../.obsidian/plugins/deck-office/telemetry-view.js');
+  const TelemetryView = createTelemetryView(class {});
+  const view = new TelemetryView({}, { lang });
   view.contentEl = doc.createElement('div');
   view.latest = { lang, telemetry: { runs } };
-  view.render(true);
+  view.render();
   return walkText(view.contentEl);
 }
 
@@ -1780,32 +1780,23 @@ test('telemetry 用运行身份去重 sql/raw 同一轮，并吸收无卡片的�
 });
 
 test('main.js 遥测视图与 office-canvas 英文界面本地化，中文保持不变', t => {
+  const previousDay = new Date(Date.now() + 8 * 3_600_000 - 86_400_000).toISOString().slice(0, 10);
   const runs = [
-    { day: '2026-11-30', project: 'Example Project', agent: 'codex', model: 'gpt-6.2-sol', effort: 'high', ok: true, firstPass: true, firstPassScore: 1, inputTokens: 1000, cachedTokens: 600, durationSec: 12 },
-    { day: '2026-11-30', project: 'Example Project', agent: 'dsh', model: 'deepseek-v4.1-flash', effort: 'default', ok: false, firstPass: false, firstPassScore: 0, inputTokens: 500, cachedTokens: 0, durationSec: 20 },
+    { day: previousDay, project: 'Example Project', agent: 'codex', model: 'gpt-6.2-sol', effort: 'high', ok: true, firstPass: true, firstPassScore: 1, inputTokens: 1000, cachedTokens: 600, durationSec: 12 },
+    { day: previousDay, project: 'Example Project', agent: 'dsh', model: 'deepseek-v4.1-flash', effort: 'default', ok: false, firstPass: false, firstPassScore: 0, inputTokens: 500, cachedTokens: 0, durationSec: 20 },
   ];
-  const enModels = renderTelemetryView(runs, 'models', 'en');
-  assert.ok(enModels.includes('All projects (7d)'), enModels.join(' | '));
-  assert.ok(enModels.includes('Calls 2'));
-  assert.ok(enModels.includes('First pass 50%'));
-  assert.ok(enModels.includes('Cache 40%'));
-  assert.ok(enModels.includes('1 runs · 100%'));
-  assert.ok(enModels.includes('1 runs · 0%'));
-  assert.equal(enModels.filter(text => CJK.test(text)).length, 0, 'en model view keeps no Chinese');
+  const en = renderTelemetryView(runs, 'en');
+  for (const label of ['All projects', '7d', '14d', '30d', 'Calls', '2', 'First pass', '50%', 'Cache', '40%',
+    'Model mix', 'gpt-6.2-sol', 'deepseek-v4.1-flash', '100%', '0%']) {
+    assert.ok(en.includes(label), label + ' missing from ' + en.join(' | '));
+  }
+  assert.equal(en.filter(text => CJK.test(text)).length, 0, 'English telemetry uses English copy');
+  assert.ok(renderTelemetryView([], 'en').includes('No telemetry in this range'));
 
-  const enTrend = renderTelemetryView(runs, 'trend', 'en');
-  assert.ok(enTrend.includes('▮ Calls'));
-  assert.ok(enTrend.includes('● First-pass rate'));
-  assert.equal(enTrend.filter(text => CJK.test(text)).length, 0, 'en trend view keeps no Chinese');
-
-  const enEmpty = renderTelemetryView([], 'models', 'en');
-  assert.ok(enEmpty.includes('No model calls in the last 7 days.'));
-
-  const zhModels = renderTelemetryView(runs, 'models', 'zh');
-  assert.ok(zhModels.includes('全部项目 (7d)'));
-  assert.ok(zhModels.includes('调用 2'));
-  assert.ok(zhModels.includes('首通 50%'));
-  assert.ok(zhModels.includes('1次 · 100%'));
+  const zh = renderTelemetryView(runs, 'zh');
+  for (const label of ['全部项目', '调用', '首通', '缓存', '模型分布', '2', '1 次', '50%', '100%']) {
+    assert.ok(zh.includes(label), label + ' missing from ' + zh.join(' | '));
+  }
 
   const canvasArt = require('../.obsidian/plugins/deck-office/office-canvas.js');
   assert.equal(canvasArt.logLine('{"type":"turn.started"}', 'en'), 'Round started');
@@ -1818,4 +1809,47 @@ test('main.js 遥测视图与 office-canvas 英文界面本地化，中文保持
     'Parallel 2 · 1 need attention');
   assert.equal(canvasArt.parallelLabel({ workload: { parallel: 2, attention: 1 } }),
     '并行 2 项 · 1 项待处理');
+});
+
+test('已删除 Python 卡片的 SQLite 孤儿镜像记录不再占工位，但重命名卡片、活进程与 no_card 仍保留', (t) => {
+  const f = fixture(t);
+  const db = f.db();
+  db.exec('ALTER TABLE tasks ADD COLUMN task_file TEXT; ALTER TABLE tasks ADD COLUMN worker_pid INTEGER; ALTER TABLE tasks ADD COLUMN no_card INTEGER');
+  db.exec("UPDATE tasks SET status='closed' WHERE id='old'");
+
+  const now = new Date().toISOString();
+  const insert = db.prepare(
+    'INSERT INTO tasks(id,agent,status,title,updated_at,mirror_path,task_file,worker_pid,no_card) VALUES (?,?,?,?,?,?,?,?,?)'
+  );
+  insert.run('orphan-1', 'antigravity', 'running', '已删卡孤儿', now, '其他任务/ad-dead_已删卡.md', path.join(f.root, '.agentdeck/raw/by-id/orphan-1/task.json'), null, 0);
+  insert.run('moved-1', 'antigravity', 'running', '改名卡', now, '其他任务/ad-old_旧路径.md', path.join(f.root, '.agentdeck/raw/by-id/moved-1/task.json'), null, 0);
+  insert.run('live-pid', 'antigravity', 'running', '活进程', now, '其他任务/ad-live_活进程.md', path.join(f.root, '.agentdeck/raw/by-id/live-pid/task.json'), process.pid, 0);
+  insert.run('slice-1', 'antigravity', 'running', '子切片', now, '其他任务/ad-slice_子切片.md', path.join(f.root, '.agentdeck/raw/by-id/slice-1/task.json'), null, 1);
+  db.close();
+
+  fs.writeFileSync(
+    path.join(f.root, '其他任务/ad-new_新路径.md'),
+    '---\nsource: python\ntask_id: moved-1\nraw_key: by-id/moved-1\nstatus: in_progress\nagent: antigravity\ntitle: 改名卡\n---\n'
+  );
+
+  const snap = f.store.snapshot();
+  assert.equal(snap.tasks.some((x) => x.task_id === 'orphan-1'), false);
+  assert.equal(snap.tasks.some((x) => x.task_id === 'moved-1'), true);
+  assert.equal(snap.tasks.some((x) => x.task_id === 'live-pid'), true);
+  assert.equal(snap.tasks.some((x) => x.task_id === 'slice-1'), true);
+
+  const f2 = fixture(t);
+  const db2 = f2.db();
+  db2.exec('ALTER TABLE tasks ADD COLUMN task_file TEXT; ALTER TABLE tasks ADD COLUMN worker_pid INTEGER; ALTER TABLE tasks ADD COLUMN no_card INTEGER');
+  db2.exec("UPDATE tasks SET status='closed' WHERE id='old'");
+  db2.prepare(
+    'INSERT INTO tasks(id,agent,status,title,updated_at,mirror_path,task_file,worker_pid,no_card) VALUES (?,?,?,?,?,?,?,?,?)'
+  ).run('orphan-1', 'antigravity', 'running', '已删卡孤儿', now, '其他任务/ad-dead_已删卡.md', path.join(f2.root, '.agentdeck/raw/by-id/orphan-1/task.json'), null, 0);
+  db2.close();
+
+  const snap2 = f2.store.snapshot();
+  const gemini = snap2.actors.find((a) => a.name === 'gemini');
+  assert.ok(gemini);
+  assert.equal(gemini.zone, 'lounge');
+  assert.equal(gemini.workload.parallel, 0);
 });

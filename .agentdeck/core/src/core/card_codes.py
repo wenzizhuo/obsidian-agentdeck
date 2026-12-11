@@ -93,10 +93,12 @@ def code_pattern(numbering):
     return re.compile(r"(?:" + "|".join(map(re.escape, prefixes)) + ")-" + FORMAT["bodyPattern"], re.ASCII | re.I)
 
 
-NUMBERED_CODE = re.compile(r"(?P<direction>[1-9]\d*(?:\.[1-9]\d*)*)(?:[._-]?s0*(?P<step>[1-9]\d*))?\Z", re.ASCII | re.I)
+NUMBERED_CODE = re.compile(r"(?P<direction>[1-9]\d*(?:\.(?:0|[1-9]\d*))*)(?:[._-]?s0*(?P<step>[1-9]\d*))?\Z", re.ASCII | re.I)
 DECK_LABELS = json.loads(Path(__file__).with_name("i18n.json").read_text(encoding="utf-8"))
-CARD_FOLDERS = tuple(dict.fromkeys(labels[key] for labels in DECK_LABELS.values() for key in ("projects", "inbox")))
 PROJECT_FOLDERS = tuple(labels["projects"] for labels in DECK_LABELS.values())
+ALTERNATE_CHINESE_INBOX = "Other Tasks"
+INBOX_FOLDERS = (*[labels["inbox"] for labels in DECK_LABELS.values()], ALTERNATE_CHINESE_INBOX)
+CARD_FOLDERS = (*PROJECT_FOLDERS, *INBOX_FOLDERS)
 
 
 def resolve_deck_lang(root: Path, vault: Path) -> str:
@@ -114,6 +116,18 @@ def resolve_deck_lang(root: Path, vault: Path) -> str:
         if any((vault / labels[key]).exists() for key in ("dashboard", "projects", "inbox")):
             return lang
     return "zh"
+
+
+def resolve_inbox_folder(vault: Path, lang: str) -> str:
+    if lang == "zh" and (vault / ALTERNATE_CHINESE_INBOX).is_dir():
+        return ALTERNATE_CHINESE_INBOX
+    return DECK_LABELS[lang]["inbox"]
+
+
+def is_inbox_card(card: Path, vault: Path) -> bool:
+    return (card.parent.name.casefold() in {folder.casefold() for folder in INBOX_FOLDERS}
+            and card.parent.parent.resolve() == vault.resolve())
+
 
 LEGACY = re.compile(r"(?P<hour>\d{8})_(?P<title>.+)\.md\Z", re.I)
 HEADER = re.compile(r"^\ufeff?---\r?\n(.*?)\r?\n---(?=\r?\n|$)", re.S)
@@ -366,6 +380,19 @@ def hashed_code(db, prefix, seed):
     raise ValueError("任务短号空间已用尽")
 
 
+def is_hash_code(code):
+    """Return True when a card code's trailing suffix is an unnumbered hash identifier."""
+    body = code.partition("-")[2].lower()
+    suffix = body.partition(".")[2] if "." in body else body
+    return (
+        len(suffix) >= 4
+        and suffix.isalnum()
+        and any(ch.isalpha() for ch in suffix)
+        and any(ch.isdigit() for ch in suffix)
+        and not NUMBERED_CODE.fullmatch(suffix)
+    )
+
+
 def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_code="", numbering=None):
     numbering = numbering or DEFAULT_NUMBERING
     register_project_codes(db)
@@ -382,7 +409,9 @@ def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_cod
         requested = prefix + stem + "." + suffix
     row = db.execute("SELECT code, project, parent_id FROM card_identity WHERE task_id = ?", (identity,)).fetchone()
     if row and requested and requested not in issued(db, identity):
-        raise ValueError(f"任务已有短号 {row[0]}，不能改为 {requested}。")
+        can_recode = is_hash_code(row[0]) and (not row[1] or row[1] == project)
+        if not can_recode:
+            raise ValueError(f"任务已有短号 {row[0]}，不能改为 {requested}。")
     if requested and row and row[0] == requested:
         parent = db.execute("SELECT code FROM card_identity WHERE task_id = ?", (parent_id,)).fetchone() if parent_id else None
         return {"code": row[0], "aliases": [alias for alias in issued(db, identity) if alias != row[0]],

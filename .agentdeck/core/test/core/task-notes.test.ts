@@ -814,6 +814,41 @@ test("single-subagent Web-delegated rounds render ### Subagent 1 and resolved mo
   assert.doesNotMatch(structured, /ad-receipt/);
 });
 
+test("round children without Contract v1 receipts render capsules for their live and terminal states", async (t) => {
+  const { projectRoot, vault } = await makeProject(t);
+  const db = openDatabase(projectRoot);
+  const childAt = new Date(2026, 10, 26, 14, 1).toISOString();
+  const cases = [
+    ["failed", "failed", null, "claude exited with code 1. See ../../../runs/dispatch.jsonl.log. API Error: 400 Invalid model.", "API Error: 400 Invalid model."],
+    ["blocked", "blocked", null, "Approval is required.", "Approval is required."],
+    ["cancelled", "cancelled", null, null, "子 Agent 已取消。"],
+    ["orphaned", "orphaned", null, null, "子 Agent 已失去执行进程。"],
+    ["completed", "done", "Legacy child completed.\nMore details.", null, "Legacy child completed."],
+    ["queued", "queued", null, null, "子 Agent 正在排队。"],
+    ["running", "running", null, null, "子 Agent 正在执行中。"],
+    ["paused", "paused", null, null, "子 Agent 已暂停。"],
+  ] as const;
+  try {
+    db.prepare("INSERT INTO task_messages(task_id, role, content, created_at) VALUES(?, 'user', 'Master goal', ?)").run(taskId, createdAt);
+    const insert = db.prepare(
+      `INSERT INTO tasks (id, parent_id, no_card, agent, prompt, status, result, error, permission, task_file, log_path, created_at, updated_at)
+       VALUES (?, ?, 1, 'claude', 'Inspect the adapter', ?, ?, ?, ?, 'child.md', 'child.log', ?, ?)`,
+    );
+    for (const [status, , result, error] of cases) {
+      insert.run("child-" + status, taskId, status, result, error, status === "completed" ? "read-only" : "", childAt, childAt);
+    }
+  } finally {
+    db.close();
+  }
+  const note = await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8");
+  assert.equal(note.match(/^### Subagent \d+$/gm)?.length, cases.length);
+  for (const [status, capsuleStatus, , , summary] of cases) {
+    const mode = status === "completed" ? "READ-ONLY" : "EXEC";
+    const capsule = `<div class="ad-receipt" data-status="${capsuleStatus}"><span class="ad-receipt-status">${capsuleStatus.toUpperCase()}</span><span class="ad-receipt-mode">${mode}</span></div>`;
+    assert.ok(note.includes(`${capsule}\n\n${summary}\n\n> [!ad-dispatch]- Prompt`), status);
+  }
+});
+
 test("structured progress renders every Contract v1 status with safe metadata and a clean summary", () => {
   const link = String.raw`[detail](C:\example\detail.md:7)`;
   const cases = [
@@ -915,4 +950,43 @@ test("renders English progress, dispatch scope, trace, and default attachment ca
   }
   assert.match(rendered, /> Keep this line verbatim\./);
   assert.match(formatHandoffNextBlock({ targetAgent: "Codex", fromAgent: "Web" }, labels), /Handoff target.*from/);
+});
+
+test("hashed project cards can recode to an explicit numbered code while keeping the hash alias", async t => {
+  const { projectRoot, vault } = await makeProject(t);
+  const routingFile = join(projectRoot, "project-routing.test.json");
+  await writeFile(routingFile, JSON.stringify({
+    projectParent: "",
+    roots: { Hashed: projectRoot },
+    aliases: {},
+    codes: { Hashed: "hs" },
+  }));
+  await mkdir(join(vault, ".agentdeck", "state"), { recursive: true });
+  await writeFile(join(vault, ".agentdeck", "state", "card-policy.json"), JSON.stringify({
+    numbering: { defaultProjectMode: "sequential", projectModes: { Hashed: "hash" } },
+  }));
+  const priorRouting = process.env.AGENTDECK_PROJECT_ROUTING;
+  process.env.AGENTDECK_PROJECT_ROUTING = routingFile;
+  t.after(() => {
+    if (priorRouting === undefined) delete process.env.AGENTDECK_PROJECT_ROUTING;
+    else process.env.AGENTDECK_PROJECT_ROUTING = priorRouting;
+  });
+  const db = openDatabase(projectRoot);
+  try {
+    db.prepare("UPDATE tasks SET source_root=?, project_name='Hashed'").run(projectRoot);
+  } finally {
+    db.close();
+  }
+  const hashedPath = syncObsidianTaskNote(taskId, projectRoot, vault)!;
+  const hashCode = basename(hashedPath).split("_")[0]!;
+  assert.match(hashCode, /^ad-hs\.[a-z0-9]{4,5}$/);
+
+  const recodedPath = syncObsidianTaskNote(taskId, projectRoot, vault, { code: "8.3" })!;
+  assert.equal(existsSync(hashedPath), false);
+  assert.equal(basename(recodedPath).split("_")[0], "ad-hs.8.3");
+  const head = parse(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(await readFile(recodedPath, "utf8"))![1]!) as Record<string, unknown>;
+  assert.equal(head.code, "ad-hs.8.3");
+  assert.deepEqual(head.aliases, [hashCode]);
+  assert.equal(findTaskCard(vault, hashCode, routingFile)?.code, "ad-hs.8.3");
+  assert.equal(findTaskCard(vault, "ad-hs.8.3", routingFile)?.code, "ad-hs.8.3");
 });

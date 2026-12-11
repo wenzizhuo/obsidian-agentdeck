@@ -678,6 +678,23 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     assert.equal(existsSync(join(hubDir, ".agentdeck/state", "remote-audit.jsonl")), true);
   });
 
+  test("remote planning writes to Other Tasks in an established Chinese vault", async () => {
+    const inbox = join(hubDir, "Other Tasks");
+    mkdirSync(inbox);
+    try {
+      const result = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
+        title: "已存在的收件目录",
+        goal: "验证网页端建卡路径。",
+      });
+      assert.equal(result.isError, false, result.text);
+      const data = JSON.parse(result.text);
+      assert.match(data.card_path, /^Other Tasks\//);
+      assert.match(readFileSync(join(hubDir, data.card_path), "utf8"), /<b>项目<\/b> Other Tasks/);
+    } finally {
+      rmSync(inbox, { recursive: true, force: true });
+    }
+  });
+
   test("unifies goal/constraints/acceptance auto-splitting and merges Web plan+handoff into one H2", async () => {
     const createRes = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
       title: "排版统一与拆条回归",

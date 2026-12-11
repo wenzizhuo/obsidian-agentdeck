@@ -155,3 +155,23 @@ test("reports Codex structured failures before stderr and uses a portable log pa
     registry: { version: 1, agents: { fakecodex: agent } },
   }), { message: "fakecodex exited with code 1. See logs/worker.log. Account quota exceeded\nERROR transport stopped" });
 });
+
+test("reports Claude Code's JSON error result in place of raw model diagnostics", async t => {
+  const projectRoot = await mkdtemp(join(tmpdir(), "agentdeck-runner-claude-error-"));
+  t.after(() => rm(projectRoot, { recursive: true, force: true }));
+  const apiError = "API Error: 400 The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed deepseek-v4.1-flash.";
+  const stderr = '[claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash","query_source":"sdk"}';
+  const script = [
+    `console.error(${JSON.stringify(stderr)});`,
+    `console.log(JSON.stringify(${JSON.stringify({ type: "result", is_error: true, result: apiError })}));`,
+    "process.exitCode = 1;",
+  ].join("\n");
+  const agent = { ...registry.agents.fakeclaude!, run: { args: ["-e", script] } };
+  await assert.rejects(runAgent({
+    agent: "claude",
+    prompt: "test",
+    projectRoot,
+    logPath: join(projectRoot, "logs", "worker.log"),
+    registry: { version: 1, agents: { claude: agent } },
+  }), { message: `claude exited with code 1. See logs/worker.log. ${apiError}` });
+});

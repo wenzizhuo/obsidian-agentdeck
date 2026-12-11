@@ -85,6 +85,27 @@ views:
       - property: formula.updated_at
         direction: DESC
   - type: table
+    name: By Project
+    filters:
+      and:
+        - note.status != "cancelled"
+    groupBy:
+      property: formula.project_group_sorted
+      direction: ASC
+    order:
+      - formula.code_col
+      - formula.task
+      - formula.status_badge
+      - formula.review_badge
+      - formula.updated_at
+    sort:
+      - property: formula.code_col
+        direction: ASC
+      - property: formula.active_rank
+        direction: ASC
+      - property: formula.updated_at
+        direction: DESC
+  - type: table
     name: All Tasks
     order:
       - formula.code_col

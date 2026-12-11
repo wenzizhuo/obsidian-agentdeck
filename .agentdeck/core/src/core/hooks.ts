@@ -258,6 +258,7 @@ function scanVaultCards(vaultRoot, recentHours, numbering) {
     }
   };
   walk(join(vaultRoot, "项目"));
+  walk(join(vaultRoot, "Other Tasks"));
   walk(join(vaultRoot, "其他任务"));
   active.sort((a, b) => (b.updatedMs || 0) - (a.updatedMs || 0));
   recent.sort((a, b) => (b.updatedMs || 0) - (a.updatedMs || 0));

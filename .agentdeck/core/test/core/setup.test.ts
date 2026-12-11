@@ -61,7 +61,7 @@ test("init wires detected Claude and Antigravity to the installed package and sk
       return { status: 0, output: "" };
     };
     const homeDir = join(scratch, "home");
-    const report = setupProject({ projectRoot, env, runCommand, homeDir, global: false });
+    const report = setupProject({ projectRoot, env, runCommand, homeDir, global: false, lang: "en" });
     const output = report.lines.join("\n");
     assert.deepEqual(report.detected, ["claude", "antigravity"]);
     assert.match(output, /codex: `codex` is not on PATH; skipped\./);
@@ -94,13 +94,26 @@ test("init wires detected Claude and Antigravity to the installed package and sk
     assert(existsSync(join(projectRoot, ".claude", "hooks", "agentdeck-claim-guard.mjs")));
     assert.match(await readFile(join(projectRoot, ".claude", "settings.json"), "utf8"), /agentdeck-claim-guard/);
 
-    // Running init again changes nothing.
+    const basePath = join(projectRoot, "Tasks.base");
+    const base = await readFile(basePath, "utf8");
+    const viewStart = base.indexOf('  - type: table\n    name: "By Project"');
+    assert.ok(viewStart > 0, "project hub links have a matching Base view");
+    const oldStarterBase = base.slice(0, viewStart);
+    await writeFile(basePath, oldStarterBase);
+
+    // Reinitialization preserves integration settings and upgrades the original starter Base.
     const before = await readFile(join(projectRoot, ".mcp.json"), "utf8");
-    setupProject({ projectRoot, env, runCommand, homeDir, global: false });
+    setupProject({ projectRoot, env, runCommand, homeDir, global: false, lang: "en" });
     assert.equal(await readFile(join(projectRoot, ".mcp.json"), "utf8"), before);
+    assert.equal(await readFile(basePath, "utf8"), base);
     assert.deepEqual((await readJson(join(projectRoot, ".claude", "settings.local.json"))).enabledMcpjsonServers, [
       "agentdeck",
     ]);
+
+    const customBase = oldStarterBase + "# Custom note\n";
+    await writeFile(basePath, customBase);
+    setupProject({ projectRoot, env, runCommand, homeDir, global: false, lang: "en" });
+    assert.equal(await readFile(basePath, "utf8"), customBase);
   });
 });
 

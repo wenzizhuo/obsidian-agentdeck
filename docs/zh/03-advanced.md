@@ -2,7 +2,7 @@
 
 > [English Guide](../en/03-advanced.md) · [上一篇：Tailscale 远端接入](./02-remote-tailscale.md)
 
-当本地工作台和远端中继都已就绪后，本文介绍 AgentDeck 的高阶工程保障能力：面向算力集群的 **SSH 只读探针**、所有者核准的 **本地检查白名单与命令暂存**、**回滚锚点与隐私门禁**，以及可选的 **Deck Office** 只读伴随视图。
+当本地工作台和远端中继都已就绪后，本文介绍 AgentDeck 的高阶工程保障能力：面向算力集群的 **SSH 只读探针**、所有者核准的 **本地检查白名单与命令暂存**、**回滚锚点与隐私门禁**、**交互式图谱工作流**，以及可选的 **Deck Office** 只读伴随视图。
 
 ---
 
@@ -14,8 +14,8 @@
 将随仓附带的 `.agentdeck/core/scripts/agentdeck_remote_probe.py`（仅使用 Python 标准库，无需安装第三方包）复制到目标主机，并验证免密 SSH 可用：
 
 ```bash
-scp .agentdeck/core/scripts/agentdeck_remote_probe.py dev@gpu-node-1:/opt/agentdeck/agentdeck_remote_probe.py
-echo '{"action":"telemetry"}' | ssh -T -o BatchMode=yes dev@gpu-node-1 python3 /opt/agentdeck/agentdeck_remote_probe.py
+scp .agentdeck/core/scripts/agentdeck_remote_probe.py ops@gpu-node-1:/srv/agentdeck/agentdeck_remote_probe.py
+echo '{"action":"telemetry"}' | ssh -T -o BatchMode=yes ops@gpu-node-1 python3 /srv/agentdeck/agentdeck_remote_probe.py
 ```
 
 ### 1.2 在本地注册远端目标
@@ -27,14 +27,14 @@ echo '{"action":"telemetry"}' | ssh -T -o BatchMode=yes dev@gpu-node-1 python3 /
   "targets": {
     "gpu-node-1": {
       "sshHost": "gpu-node-1",
-      "probePath": "/opt/agentdeck/agentdeck_remote_probe.py",
+      "probePath": "/srv/agentdeck/agentdeck_remote_probe.py",
       "allowedRoots": {
-        "workspace": "/home/dev/projects/example-app",
-        "logs": "/home/dev/logs"
+        "workspace": "/srv/example-app",
+        "logs": "/var/log/example-app"
       },
       "queueAdapter": {
         "type": "slurm",
-        "user": "dev"
+        "user": "ops"
       },
       "timeoutMs": 8000
     }
@@ -105,15 +105,35 @@ node .agentdeck/core/bin/agentdeck.mjs audit-privacy --scope git
 node .agentdeck/core/bin/agentdeck.mjs audit-privacy --scope release
 ```
 
+批准暂存命令与执行回滚是两项独立决定：前者不会生成回滚锚点，后者也不会批准或执行暂存命令。
+
 ---
 
-## 4. 可选视图：Deck Office（Optional HUD）
+## 4. 工作台、图谱与布局
+
+### 工作台与独立台账
+
+`ad-workbench` 从本地卡片生成「项目阵地」「当前任务」「近期动态」。点击状态数字或项目卡片即可筛选。「待开始」合并待开始任务与有暂存命令的任务，每张卡只计一次。点击短号复制短号，按住 Shift 点击复制任务 ID，点标题打开任务卡。「全部台账」打开独立的 `任务索引.base`，其中「按项目」视图可对台账分组。
+
+### 用图谱查看关联脉络
+
+打开 **AgentDeck 全局图谱** 可浏览当前库。按项目或日期筛选星点，拖动项目主星可保存位置，执行「重置布局」可返回自动布局。单击任务星点即可打开对应笔记。
+
+局部图谱随当前笔记切换。浏览任务卡时，当前卡、祖先、临近分支与直接横向关联保持清晰，同项目远景压暗。底部读数条支持复制短号，右上按钮支持切换整页清单、适应画布和在全局图谱中定位。打开工作台时，局部图谱显示项目名。
+
+### 恢复推荐布局
+
+首次启用与命令面板的**恢复推荐布局**均可应用左上文件列表、左下同组办公室、局部图谱和遥测的布局。中央固定工作台，右侧栏折叠。恢复时保留其他已打开的笔记。已有用户正常启动时，Obsidian 继续加载各自保存的布局。
+
+---
+
+## 5. 可选视图：Deck Office（Optional HUD）
 
 **Deck Office**（`.obsidian/plugins/deck-office/`）是一个**严格只读、完全可选**的 Obsidian 伴随插件。即使不启用它，你依然可以使用 `Deck Core`、`Deck Relay` 与 `Deck Board` 跑通全套工程协作；需要更直观的实时状态反馈时，再按需开启即可：
 
 - **像素办公室工位图**：根据本地活动和 SQLite 任务状态，实时展示 `Codex`、`Claude`、`Antigravity`、`DSH`、`Web` 等角色是在工位编码、开会还是休息。
 - **实时输出尾部与卡片直达**：直接查看正在运行任务的最新输出行，并一键跳转对应的任务卡（`打开任务卡` / `进展记录`）。
-- **7 日遥测与模型分布图表**：查看近 7 天各项目的调用次数、首通率与缓存命中率（命令面板执行 `打开 Agent 遥测`、`打开遥测趋势`、`打开模型分布`）。
+- **7 日遥测与模型分布图表**：查看近 7 天各项目的调用次数、首通率与缓存命中率（命令面板执行 `打开遥测`）。
 - **额度仪表盘**：读取外部工具写入的本地额度快照 JSON（若在 `agents.local.yaml` 中配置了 `usage.file`），全程不接触账号凭据。
 
 启用步骤：

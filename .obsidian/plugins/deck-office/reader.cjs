@@ -4,15 +4,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { StringDecoder } = require('node:string_decoder');
+const { buildWorkbench } = require('./workbench.cjs');
 const telemetryShared = require(path.join(__dirname, '..', '..', '..', '.agentdeck', 'telemetry-shared.cjs'));
 
 const TAIL = 64 * 1024;
 const MAX_IMAGE = 256 * 1024 * 1024;
 const RECENT = 6 * 3600 * 1000;
+const TELEMETRY_HISTORY = 30 * 24 * 3600 * 1000;
 const GEMINI_ACTIVE_MS = 120 * 1000;
 // Both vault layouts are scanned so a vault can be renamed between zh and en
 // without losing existing cards and run manifests.
-const AREAS = ['项目', '其他任务', 'Projects', 'Inbox'];
+const AREAS = ['项目', 'Other Tasks', 'Projects', 'Inbox', '其他任务'];
 const SUMMARY_NAMES = new Set(['断点摘要.md', 'Summary.md']);
 const TRANSCRIPT_NAMES = new Set(['交互记录.md', 'Transcript.md']);
 const ROSTER = [
@@ -115,7 +117,7 @@ function detectLang(root) {
     try { return fs.existsSync(path.join(root, relative)); } catch { return false; }
   };
   if (has('Dashboard.md') || has('Projects') || has('Inbox')) return 'en';
-  if (has('工作台.md') || has('项目') || has('其他任务')) return 'zh';
+  if (has('工作台.md') || has('项目') || has('Other Tasks') || has('其他任务')) return 'zh';
   return 'zh';
 }
 
@@ -124,7 +126,7 @@ function detectLang(root) {
 // the shipped ad/ah pair so an untouched vault keeps working.
 const DEFAULT_NUMBERING = { prefix: 'ad', acceptedPrefixes: ['ah'] };
 const PREFIX_RE = /^[a-z][a-z\d]*$/i;
-const CODE_BODY = '[a-z\\d]+(?:\\.(?:[1-9]\\d*|[a-z\\d]+)(?:\\.[1-9]\\d*)*)?';
+const CODE_BODY = '[a-z\\d]+(?:\\.(?:[1-9]\\d*|[a-z\\d]+)(?:\\.(?:0|[1-9]\\d*))*)?';
 function readNumbering(root) {
   const fallback = { prefix: DEFAULT_NUMBERING.prefix, acceptedPrefixes: DEFAULT_NUMBERING.acceptedPrefixes.slice() };
   let raw;
@@ -316,6 +318,7 @@ function readTaskRows(file, previous) {
       'updated_at',
       'finished_at',
       'mirror_path',
+      'task_file',
       'log_path',
       'model',
       'model_override',
@@ -334,7 +337,7 @@ function readTaskRows(file, previous) {
   });
 }
 
-function readTaskExtras(file, previous) {
+function readTaskExtras(file, previous, nowMs) {
   return readSnapshot(file, previous, (db) => {
     const tables = new Set(
       db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name)
@@ -343,27 +346,36 @@ function readTaskExtras(file, previous) {
     if (tables.has('task_runs')) {
       const runCols = new Set(db.prepare('PRAGMA table_info(task_runs)').all().map((c) => c.name));
       const resumedSel = runCols.has('resumed') ? 'resumed' : '0 AS resumed';
-      runs = db.prepare(`SELECT id, task_id, agent, model, effort, ${resumedSel}, status, started_at, finished_at, usage_json FROM task_runs ORDER BY id DESC LIMIT 500`).all();
+      runs = db.prepare(`SELECT id, task_id, agent, model, effort, ${resumedSel}, status, started_at, finished_at, usage_json FROM task_runs WHERE julianday(started_at) >= julianday(?) ORDER BY id DESC`)
+        .all(new Date(nowMs - TELEMETRY_HISTORY).toISOString());
     }
     const reviews = tables.has('task_reviews')
       ? db.prepare('SELECT task_id, delivery_round, status FROM task_reviews').all()
       : [];
     const notices = tables.has('notices')
-      ? db.prepare("SELECT id, task_id, kind, message, created_at FROM notices WHERE kind = 'web_handoff' AND delivered_at IS NULL ORDER BY id DESC LIMIT 20").all()
+      ? db.prepare("SELECT id, task_id, kind, message, created_at FROM notices WHERE kind = 'web_handoff' AND delivered_at IS NULL ORDER BY id DESC").all()
       : [];
     const staged = tables.has('staged_commands')
       ? db.prepare("SELECT id, task_id, command, cwd, purpose, created_at FROM staged_commands WHERE status = 'staged' ORDER BY id DESC LIMIT 20").all()
       : [];
-    return { runs, reviews, notices, staged };
+    const stagedByTask = tables.has('staged_commands')
+      ? db.prepare("SELECT task_id AS taskId, COUNT(*) AS count FROM staged_commands WHERE status = 'staged' GROUP BY task_id").all()
+      : null;
+    const stagedCount = stagedByTask?.reduce((total, entry) => total + entry.count, 0) || 0;
+    return { runs, reviews, notices, staged, stagedByTask, stagedCount };
   });
 }
 
 // Vault areas are bilingual: a project card lives under `项目/<name>/` in a zh
 // vault and `Projects/<name>/` in an en vault. Inbox cards stay area-level.
-const inboxLabel = (lang) => (lang === 'en' ? 'Inbox' : '其他任务');
+function inboxLabel(lang, root) {
+  if (lang === 'en') return 'Inbox';
+  const alternate = root && fs.statSync(path.join(root, 'Other Tasks'), { throwIfNoEntry: false })?.isDirectory();
+  return alternate ? 'Other Tasks' : '其他任务';
+}
 
-function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh', numbering = DEFAULT_NUMBERING) {
-  const cutoff = nowMs - 30 * 24 * 3600 * 1000;
+function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh', numbering = DEFAULT_NUMBERING, inboxProject = inboxLabel(lang)) {
+  const cutoff = nowMs - TELEMETRY_HISTORY;
   const reviewMap = new Map();
   for (const r of sqlExtras?.reviews || []) {
     const prev = reviewMap.get(r.task_id);
@@ -390,17 +402,25 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
     if (!s) return '';
     const named = /(?:^|\/)(?:项目|Projects)\/([^/]+)\//.exec(s);
     if (named) return cleanProject(named[1]);
-    const inbox = /(?:^|\/)(?:其他任务|Inbox)\//.exec(s);
-    if (inbox) return inboxLabel(lang);
+    const inbox = /(?:^|\/)(?:Other Tasks|Inbox|其他任务)\//.exec(s);
+    if (inbox) return inboxProject;
     return '';
   };
-  const normalizeModelEffort = telemetryShared.normalizeTelemetryIdentity;
+  const normalizeModelEffort = (agent, model, effort) => {
+    const identity = telemetryShared.normalizeTelemetryIdentity(agent, model, effort);
+    const name = identity.model.normalize('NFKC');
+    const modelKey = name.toLowerCase().replace(/[\s_‐‑–—-]+/g, '-');
+    return { ...identity, model: name, modelKey };
+  };
   const extractCacheMetrics = (usageInput) => {
     let u = usageInput;
     if (typeof u === 'string' && u.trim()) {
       try { u = JSON.parse(u); } catch { u = null; }
     }
-    if (!u || typeof u !== 'object') return { inputTokens: null, cachedTokens: null };
+    if (!u || typeof u !== 'object') return { inputTokens: null, cachedTokens: null, outputTokens: null };
+    const output = u.outputTokens ?? u.output_tokens;
+    const outputTokens = output != null && Number.isFinite(Number(output)) && Number(output) >= 0
+      ? Number(output) : null;
     const freshExplicit = Number(u.freshInputTokens ?? u.fresh_input_tokens);
     const inp = Number(u.inputTokens ?? u.input_tokens);
     const cachedRaw = Number(u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? 0);
@@ -414,10 +434,11 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
     } else if (cached > 0) {
       totalInput = cached;
     }
-    if (!Number.isFinite(totalInput) || totalInput <= 0) return { inputTokens: null, cachedTokens: null };
+    if (!Number.isFinite(totalInput) || totalInput <= 0) return { inputTokens: null, cachedTokens: null, outputTokens };
     return {
       inputTokens: totalInput,
       cachedTokens: Math.min(totalInput, cached),
+      outputTokens,
     };
   };
   const parentTaskIds = new Set();
@@ -459,9 +480,10 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
       _isOrchestrator: isOrchestrator,
       _cancelled: cancelled,
       day: toDay(ms),
-      project: cleanProject(task?.project_name) || projectFromPath(task?.mirror_path) || inboxLabel(lang),
+      project: cleanProject(task?.project_name) || projectFromPath(task?.mirror_path) || inboxProject,
       agent: id.agent,
       model: id.model,
+      modelKey: id.modelKey,
       effort: id.effort,
       ok,
       firstPass: !ok ? false : null,
@@ -469,6 +491,7 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
       durationSec: dur,
       inputTokens: cache.inputTokens,
       cachedTokens: cache.cachedTokens,
+      outputTokens: cache.outputTokens,
     });
   }
   for (const r of rawRuns || []) {
@@ -497,9 +520,10 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
       _isOrchestrator: isOrchestrator,
       _cancelled: cancelled,
       day: toDay(ms),
-      project: cleanProject(r.project_name) || cleanProject(r.project) || projectFromPath(r.transcript) || inboxLabel(lang),
+      project: cleanProject(r.project_name) || cleanProject(r.project) || projectFromPath(r.transcript) || inboxProject,
       agent: id.agent,
       model: id.model,
+      modelKey: id.modelKey,
       effort: id.effort,
       ok,
       firstPass: !ok ? false : (typeof r.first_pass === 'boolean' ? r.first_pass : null),
@@ -507,6 +531,7 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
       durationSec: typeof r.duration_sec === 'number' ? r.duration_sec : null,
       inputTokens: cache.inputTokens,
       cachedTokens: cache.cachedTokens,
+      outputTokens: cache.outputTokens,
     });
   }
 
@@ -570,6 +595,8 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
   }
 
   for (const s of samples) {
+    s.firstPassNumerator = s.firstPassScore ?? (s.firstPass === null ? 0 : Number(s.firstPass));
+    s.firstPassDenominator = Number(s.firstPassScore !== null || s.firstPass !== null);
     delete s._key;
     delete s._taskId;
     delete s._ms;
@@ -1076,6 +1103,7 @@ class OfficeStore {
   constructor(root, options = {}) {
     this.root = fs.realpathSync(root);
     this.lang = detectLang(this.root);
+    this.inbox = inboxLabel(this.lang, this.root);
     this.numbering = readNumbering(this.root);
     this.raw = path.join(this.root, '.agentdeck', 'raw');
     this.sqlFile = path.join(this.root, '.agentdeck/state', 'agentdeck.db');
@@ -1132,7 +1160,8 @@ class OfficeStore {
   readCached(file, json) {
     const previous = this.cache.get(file);
     try {
-      const signature = stamp(stat(file));
+      const info = stat(file);
+      const signature = stamp(info);
       if (signature === '-') {
         this.cache.delete(file);
         return null;
@@ -1141,7 +1170,7 @@ class OfficeStore {
       const value = json
         ? JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
         : frontmatter(readRange(file, 0, 64 * 1024).toString('utf8'));
-      this.cache.set(file, { signature, value });
+      this.cache.set(file, { signature, value, modified: Number(info.mtimeMs) });
       return value;
     } catch (error) {
       this.rawWarning = error.message;
@@ -1282,16 +1311,24 @@ class OfficeStore {
     let health;
     try {
       this.sql = readTaskRows(this.sqlFile, this.sql);
-      this.sqlExtras = readTaskExtras(this.sqlFile, this.sqlExtras);
+      this.sqlExtras = readTaskExtras(this.sqlFile, this.sqlExtras, now);
       health = this.sql.state;
     } catch (e) {
       health = 'stale';
       this.sqlError = e.message;
     }
     const notes = new Map(),
-      mirrors = new Map();
+      mirrors = new Map(),
+      cardTaskIds = new Set();
+    const workbenchEntries = [];
     for (const file of this.notes) {
       const data = this.readCached(file, false);
+      if (data?.task_id) cardTaskIds.add(data.task_id);
+      if (data && (data.task_id || data.ad_type === 'project_hub' || SUMMARY_NAMES.has(path.basename(file)))) {
+        workbenchEntries.push({
+          file: slash(path.relative(this.root, file)), data, modified: this.cache.get(file)?.modified,
+        });
+      }
       if (data?.task_id && data.source !== 'python') mirrors.set(data.task_id, { file, data });
       if (data?.source === 'python' && data.raw_key && within(this.root, path.resolve(this.root,data.raw_key)))
         notes.set(path.join(this.root,data.raw_key), {file,data});
@@ -1324,6 +1361,19 @@ class OfficeStore {
     for (const row of sqlRows.values()) {
       const mirror = mirrors.get(row.id);
       const mirrorFile = mirror?.file || (row.mirror_path && existing(this.root, row.mirror_path));
+      const isPythonMirrorTask =
+        Boolean(row.mirror_path) &&
+        !row.no_card &&
+        !row.worker_pid &&
+        /(?:^|[\\/])\.agentdeck[\\/]raw[\\/]by-id[\\/][^\\/]+[\\/]task\.json$/i.test(String(row.task_file || ''));
+      if (
+        isPythonMirrorTask &&
+        !mirrorFile &&
+        !cardTaskIds.has(row.id) &&
+        !existing(this.root, row.task_file)
+      ) {
+        continue;
+      }
       let changed = false;
       try {
         changed = JSON.parse(row.changed_files_json || '[]').length > 0;
@@ -1621,8 +1671,14 @@ class OfficeStore {
       });
     }
     const telemetry = buildTelemetryPayload(
-      this.sqlExtras?.rows || {}, sqlRows, rawRunsForTelemetry, now, this.lang, this.numbering);
+      this.sqlExtras?.rows || {}, sqlRows, rawRunsForTelemetry, now, this.lang, this.numbering, this.inbox);
     const pendingAlerts = buildPendingAlerts(this.sqlExtras?.rows || {}, sqlRows, this.lang);
+    const workbench = buildWorkbench({
+      entries: workbenchEntries, now, inbox: this.inbox, pendingAlerts, timestamp,
+      stagedByTask: this.sqlExtras?.rows?.stagedByTask, liveTaskIds: liveSqlIds,
+      stagedCount: this.sqlExtras?.rows?.stagedCount || 0,
+      taskCode: (code, file) => taskCode(code, file, this.numbering),
+    });
     return {
       actors,
       tasks,
@@ -1630,7 +1686,8 @@ class OfficeStore {
       lang: this.lang,
       remoteLights,
       telemetry,
-      pendingAlerts,
+      workbench,
+      pendingAlerts: { ...pendingAlerts, handoffs: pendingAlerts.handoffs.slice(0, 20) },
       health: {
         sql: health,
         sqlError: health === 'stale' ? this.sqlError : '',

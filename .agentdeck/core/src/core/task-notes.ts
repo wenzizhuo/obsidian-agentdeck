@@ -1,5 +1,5 @@
 import { cardCodePattern, codeFromCardPath, loadCardPolicy } from "./card-policy.js";
-import { cardFolders, deckLabels, resolveDeckLang, type DeckLabels } from "./i18n.js";
+import { cardFolders, deckLabels, resolveDeckLang, resolveInboxFolder, type DeckLabels } from "./i18n.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -767,15 +767,49 @@ function receiptSummary(receipt: ReceiptHeader, labels: DeckLabels): string {
   return roundSummary(receipt) || receiptDefaults[receipt.status][labels === deckLabels.en ? "en" : "zh"];
 }
 
-function formatReceiptSummary(receipt: ReceiptHeader, labels: DeckLabels, workspace?: string): string {
-  const { status, mode, metadata } = receipt;
+function formatReceiptCapsule(status: string, mode: string, metadata: string[] = []): string {
   const spans = [
     `<span class="ad-receipt-status">${html(status)}</span>`,
     `<span class="ad-receipt-mode">${html(mode)}</span>`,
     ...metadata.map(field => `<span class="ad-receipt-${/^cause\s*:/i.test(field) ? "cause" : "meta"}">${html(field)}</span>`),
   ];
-  return `<div class="ad-receipt" data-status="${status.toLowerCase()}">${spans.join("")}</div>\n\n`
+  return `<div class="ad-receipt" data-status="${status.toLowerCase()}">${spans.join("")}</div>`;
+}
+
+function formatReceiptSummary(receipt: ReceiptHeader, labels: DeckLabels, workspace?: string): string {
+  const { status, mode, metadata } = receipt;
+  return formatReceiptCapsule(status, mode, metadata) + "\n\n"
     + sanitizeFileLinks(receiptSummary(receipt, labels), workspace ?? process.cwd());
+}
+
+const childStatusText: Partial<Record<string, { en: string; zh: string }>> = {
+  queued: { en: "Subagent is queued.", zh: "子 Agent 正在排队。" },
+  running: { en: "Subagent is running.", zh: "子 Agent 正在执行中。" },
+  paused: { en: "Subagent is paused.", zh: "子 Agent 已暂停。" },
+  failed: { en: "Subagent failed.", zh: "子 Agent 执行失败。" },
+  blocked: { en: "Subagent is blocked.", zh: "子 Agent 执行受阻。" },
+  cancelled: { en: "Subagent was cancelled.", zh: "子 Agent 已取消。" },
+  orphaned: { en: "Subagent was orphaned.", zh: "子 Agent 已失去执行进程。" },
+  completed: receiptDefaults.DONE,
+};
+
+function formatChildStatusSummary(child: NoCardChild, reply: string, labels: DeckLabels, workspace: string): string {
+  const receipt = parseReceiptHeader(reply);
+  if (receipt) return formatReceiptSummary(receipt, labels, workspace);
+  const { status } = child;
+  if (!Object.hasOwn(childStatusText, status)) return "";
+  let excerpt = "";
+  if (["failed", "blocked", "cancelled", "orphaned"].includes(status)) {
+    const error = child.error?.trim() || reply;
+    const log = /\bSee [^\r\n]+?\.log\.(?=\s|$)/.exec(error);
+    const reason = log ? error.slice(log.index + log[0].length).trim() || error.slice(0, log.index) : error;
+    excerpt = roundSummary(reason);
+  } else if (status === "completed") {
+    excerpt = roundSummary(reply);
+  }
+  const summary = excerpt || childStatusText[status]![labels === deckLabels.en ? "en" : "zh"];
+  const capsule = formatReceiptCapsule(status === "completed" ? "DONE" : status.toUpperCase(), (child.permission?.trim() || "exec").toUpperCase());
+  return capsule + "\n\n" + sanitizeFileLinks(summary, workspace);
 }
 
 function formatReplyCallout(rawReply: string, workspace?: string, legacyDispatch = false): string {
@@ -1023,7 +1057,7 @@ function roundSummary(reply: string | ReceiptHeader): string {
 }
 
 
-function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectRoot: string, messages: Message[], runs: Run[], manual: string, extra: NoteMetadata, reviews: DeliveryReview[], relations: string, previous = "", webNotes: WebNoteRow[] = [], children: NoCardChild[] = [], labels: DeckLabels = deckLabels.zh): string {
+function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectRoot: string, messages: Message[], runs: Run[], manual: string, extra: NoteMetadata, reviews: DeliveryReview[], relations: string, previous = "", webNotes: WebNoteRow[] = [], children: NoCardChild[] = [], labels: DeckLabels = deckLabels.zh, inbox = labels.inbox): string {
   const title = taskTitle(task).replace(/\s+/g, " ");
   const parsedWebNotes = webNotes.map((row) => ({ row, payload: parseWebNotePayload(row.content) }));
   // delegate_task writes one plan note carrying the caller model/effort and a
@@ -1091,7 +1125,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
   const message = (text: string, depth = 3) => demoteHeadings(sanitizeFileLinks(text, workspace), depth);
   const alert = Boolean(task.error?.trim()) || ["blocked", "failed", "needs_reassignment", "orphaned"].includes(task.status);
   const result = task.result?.trim();
-  const meta = [[labels.project, task.project_name || labels.inbox], [labels.status, status.replace(/^[^\p{L}\d]+/u, "")],
+  const meta = [[labels.project, task.project_name || inbox], [labels.status, status.replace(/^[^\p{L}\d]+/u, "")],
     [labels.updated, displayTime], [labels.workspace, workspace.replace(/\/$/, "").split("/").at(-1) || workspace]];
   const metaRow = meta.map(([label, value]) =>
     "<span" + (label === labels.workspace ? ' title="' + html(workspace) + '"' : "") +
@@ -1318,7 +1352,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
         const chain = child.runs.map((run) => run.agent).filter((value, i, all) => i === 0 || all[i - 1] !== value);
         const transferred = chain.length > 1 || (child.reassignments ?? 0) > 0;
         const dur = lastRun ? formatDurationSec(lastRun.started_at, lastRun.finished_at) : "";
-        const mark = child.status === "completed" ? "✓" : child.status === "running" || child.status === "queued" ? "…" : "×";
+        const mark = child.status === "completed" ? "✓" : ["running", "queued", "paused"].includes(child.status) ? "…" : "×";
         const chainText = chain.map((a) => agentLabels[a] ?? a).join(" → ");
         const statusSuffix = [transferred && chainText ? `转派 ${chainText}` : "", dur ? `${mark} ${dur}` : mark]
           .filter(Boolean).join(" ");
@@ -1345,12 +1379,12 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
         parts.push(entry.summary);
       }
       childViews.forEach(({ child, lastRun, chain, transferred }, i) => {
-        const replyText = child.result?.trim() || child.error?.trim() || "（子 Agent 尚未返回结果）";
-        const receipt = parseReceiptHeader(replyText);
+        const replyText = child.result?.trim() || child.error?.trim() || "";
+        const statusSummary = formatChildStatusSummary(child, replyText, labels, workspace);
         parts.push(`### Subagent ${i + 1}`);
-        if (receipt) parts.push(formatReceiptSummary(receipt, labels, workspace));
+        if (statusSummary) parts.push(statusSummary);
         parts.push(callout("dispatch", "Prompt", formatDispatchPrompt(child.prompt, workspace), true));
-        parts.push(formatReplyCallout(replyText, workspace));
+        parts.push(formatReplyCallout(replyText || "（子 Agent 尚未返回结果）", workspace));
         let childChanged: string[] = [];
         try {
           const parsed = child.changed_files_json ? JSON.parse(child.changed_files_json) as unknown : [];
@@ -1663,7 +1697,9 @@ export function syncObsidianTaskNote(
     const source = task.source_root ?? projectRoot;
     const candidate = candidateProject(source, loadProjectRoutes(projectRoot, options.projectRoutingPath, stateDir), projectRoot);
 
-    const labels = deckLabels[resolveDeckLang({ projectRoot, vaultRoot: obsidianRoot, stateDir })];
+    const lang = resolveDeckLang({ projectRoot, vaultRoot: obsidianRoot, stateDir });
+    const labels = deckLabels[lang];
+    const inbox = resolveInboxFolder(obsidianRoot, lang);
     const aliases = loadProjectRoutes(obsidianRoot, options.projectRoutingPath).aliases ?? {};
     const assignedProject = task.project_name && (aliases[task.project_name] ?? task.project_name);
     const existingProjectCard = Object.values(deckLabels).some(label => task.mirror_path?.startsWith(label.projects + "/"));
@@ -1699,7 +1735,7 @@ export function syncObsidianTaskNote(
     }
     const folder = task.project_name?.trim()
       ? labels.projects + "/" + safeSegment(task.project_name, labels.project)
-      : labels.inbox;
+      : inbox;
     const oldPath = original && notePath(relative(obsidianRoot, original));
     const oldName = original && basename(original);
     const formerTitle = oldName && (/^\d{8}_/.test(oldName) ||
@@ -1793,7 +1829,7 @@ export function syncObsidianTaskNote(
         runs: database.prepare("SELECT agent, model, effort, model_tier, status, started_at, finished_at, usage_json, error FROM task_runs WHERE task_id=? ORDER BY id")
           .all(child.id) as unknown as NoCardChild["runs"],
       }));
-    const content = renderNote(task, commands, projectRoot, messages, runs, manual, extra, reviews.filter(review => review.delivery_round !== round), relationsSection(relations, obsidianRoot, labels), previous, webNotes, children, labels);
+    const content = renderNote(task, commands, projectRoot, messages, runs, manual, extra, reviews.filter(review => review.delivery_round !== round), relationsSection(relations, obsidianRoot, labels), previous, webNotes, children, labels, inbox);
     if (original && original !== target && oldText !== undefined) {
       mkdirSync(dirname(target), { recursive: true });
       if (existsSync(target)) throw new Error("重分类目标已存在，请核对卡片");

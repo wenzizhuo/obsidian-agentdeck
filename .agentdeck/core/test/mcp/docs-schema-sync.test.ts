@@ -185,7 +185,7 @@ function verifyCommands(
 test("the daily playbook and workflow agree with the Node and Python CLI help", () => {
   const help = execFileSync(process.execPath, [bin, "--help"], { encoding: "utf8", windowsHide: true });
   const nodeRoutes = new Map<string, string>();
-  for (const line of help.matchAll(/^  agentdeck ((?:(?:tasks|workbench) )?[a-z-]+)(?: |$)(.*)$/gm)) {
+  for (const line of help.matchAll(/^  agentdeck ((?:(?:tasks|workbench|project) )?[a-z-]+)(?: |$)(.*)$/gm)) {
     nodeRoutes.set(line[1]!, line[2]!);
   }
   const stage = spawnSync(process.execPath, [bin, "command", "stage"], { encoding: "utf8", windowsHide: true });
@@ -201,13 +201,13 @@ test("the daily playbook and workflow agree with the Node and Python CLI help", 
     init: ["--lang"], agents: ["--agent"], "tasks status": [], "tasks delegate": ["--scope"],
     "tasks reassign": [], "tasks rebuild-notes": ["--task"], "command stage": ["--task", "--file"],
     "audit-untracked": [], "audit-privacy": ["--scope"], rollback: ["--dry-run"],
-    telemetry: [], "workbench refresh": [],
+    telemetry: [], "project init": ["--code", "--workspace", "--goal"], "workbench refresh": [],
   };
   verifyCommands(nodeInvocations(skill), nodeRoutes, nodeRequired);
   verifyCommands(nodeInvocations(workflow), nodeRoutes, {
     init: ["--lang"], agents: [], "command stage": ["--task", "--file"],
     "audit-untracked": [], "audit-privacy": ["--scope"], rollback: ["--round", "--dry-run", "--apply", "--prune-new"],
-    telemetry: [], "workbench refresh": [],
+    telemetry: [], "project init": ["--code", "--workspace", "--goal"], "workbench refresh": [],
   });
   assert.match(help, /init \[--lang <en\|zh>\]/);
   assert.match(skill, /deck init --lang en/);

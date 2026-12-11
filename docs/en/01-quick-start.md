@@ -26,18 +26,24 @@ This guide gets **AgentDeck** running locally with **Obsidian** as your visual c
 
 ---
 
-## 3. Option A — Explore the Included Demo Vault First (Recommended)
+## 3. Option A — Open the Demo Vault
 
-Want to see what an active multi-agent board looks like before wiring up your own repository?
+From a clone, run the following command to install Deck Office and its shared reader files into the demo. You can explore the demo without configuring an agent or creating a task database.
 
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/wenzizhuo/obsidian-agentdeck.git
-   cd obsidian-agentdeck
-   ```
-2. Open Obsidian → **Open folder as vault** → select `docs/demo-vault/en` (or `docs/demo-vault/zh` for Chinese).
-3. In Obsidian **Settings → Appearance → CSS snippets**, enable **`agentdeck-visual`**.
-4. Open `Dashboard.md` to inspect the live task table, status pills, `.ad-receipt` capsules, and collapsible `[!ad-attachment]-` / `[!ad-reply]-` callouts across `in_progress`, `async`, `completed`, and `blocked` cards.
+```bash
+node docs/demo-vault/prepare.mjs en
+```
+
+Open `docs/demo-vault/en` as a vault in Obsidian Desktop. To try Chinese, pass `zh` and open `docs/demo-vault/zh`. Trust the demo vault when Obsidian asks whether it may load the bundled plugin. If it opens in Restricted Mode, enable Deck Office under **Settings → Community plugins**, then run **Restore recommended layout** from the Command Palette.
+
+| Where | Try this |
+|---|---|
+| **Dashboard** | Click **Ready** or a project. Open **All Tasks** for the standalone ledger. |
+| **AgentDeck Graph** | Open it from the Command Palette, then filter by project or date. Clear filters to see six galaxies and the 90-node Inbox belt. |
+| **AgentDeck Local Graph** | Open `ad-nv.8.7` and select the tab below File Explorer. Toggle the relation list or use **Locate in Global Graph**. |
+| **Task history** | On `ad-nv.8.7`, open **Reply** and the **Staged command and rollback anchor** attachment to inspect the fictional handoffs. |
+
+The bundled cards are synthetic. The activity in the README screenshots was seeded for capture. To try a live dispatch in your own workspace, follow Option B.
 
 ---
 
@@ -63,9 +69,9 @@ node .agentdeck/core/bin/agentdeck.mjs init --lang zh
 
 > **Tip**: If `.agentdeck/core` is linked globally (`npm link` inside `.agentdeck/core`), you can simply run `deck init --lang en` or `agentdeck init --lang en`.
 >
-> **Split Hub + Workspace mode**: Want your Obsidian vault in `D:\Vaults\AgentDeck` while keeping your code repo in `D:\Code\my-app`? Pass `--workspace`:
+> **Split Hub + Workspace mode**: Want your Obsidian vault in `<vault-path>` while keeping your code repo in `<repository-path>`? Pass `--workspace`:
 > ```bash
-> deck init --lang en --project-root D:/Vaults/AgentDeck --workspace D:/Code/my-app
+> deck init --lang en --project-root <vault-path> --workspace <repository-path>
 > ```
 
 What `deck init` creates automatically:
@@ -165,11 +171,11 @@ Task short codes (such as `ad-ex.1` or `ad-ex.1.1`) are controlled by the `numbe
 | `inboxStyle` | Numbering style for unassigned tasks in `Inbox/` (`"hash"` or `"sequential"`). |
 | `allowInitZero` | Whether initialization cards ending in `.0` (e.g., `ad-ex.0`) are permitted. |
 
-> **Rule of thumb**: Changing `prefix` only affects newly created cards—existing cards keep their issued codes and remain resolvable through `acceptedPrefixes`.
+> **Rule of thumb**: Changing `prefix` only affects newly created cards—existing cards keep their issued codes and remain resolvable through `acceptedPrefixes`. Cards issued under `"hash"` mode (such as `ad-ex.a1b2`) can be finalized once to an explicit numbered code during execution via `python -B -X utf8 .agentdeck/agent_dispatch.py handoff --task-dir <hash-code> --code <number>` while retaining the prior hash in `aliases`; already-numbered cards cannot be recoded.
 
 ---
 
 ## Next Steps
 
 - **Want to plan from your phone or cloud web AI?** Continue to [02 — Remote Access via Tailscale & OAuth 2.1](./02-remote-tailscale.md).
-- **Want SSH cluster probes, rollback anchors, and optional Deck Office HUD?** See [03 — Advanced Operations](./03-advanced.md).
+- **Want SSH cluster probes, rollback anchors, the interactive graph workflow, and the optional Deck Office HUD?** See [03 — Advanced Operations](./03-advanced.md).

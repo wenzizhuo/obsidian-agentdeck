@@ -26,18 +26,24 @@
 
 ---
 
-## 3. 方式 A：先直接打开自带 Demo Vault 体验效果（推荐）
+## 3. 方式 A：打开演示库
 
-在动手接入自己的代码仓之前，你可以先在 Obsidian 里打开仓库自带的脱敏演示库，立刻看到完整控制面长什么样：
+在克隆后的仓库根目录运行下面的命令。它会将 Deck Office 和共享读取文件安装到演示库。浏览演示内容无需配置 Agent 或创建任务数据库。
 
-1. 克隆本仓库：
-   ```bash
-   git clone https://github.com/wenzizhuo/obsidian-agentdeck.git
-   cd obsidian-agentdeck
-   ```
-2. 打开 Obsidian → **打开本地仓库（Open folder as vault）** → 选择 `docs/demo-vault/zh`（或英文版 `docs/demo-vault/en`）。
-3. 在 Obsidian **设置 → 外观 → CSS 代码片段（CSS snippets）** 中开启 **`agentdeck-visual`**。
-4. 打开 `工作台.md`，即可看到覆盖 `进行中（in_progress）`、`外部运行（async）`、`待验收（completed）`、`阻塞告警（blocked）` 的真实感任务卡、`.ad-receipt` 语义回执胶囊，以及可折叠的 `[!ad-attachment]-` 与 `[!ad-reply]-` 归档块。
+```bash
+node docs/demo-vault/prepare.mjs zh
+```
+
+用 Obsidian 桌面端将 `docs/demo-vault/zh` 打开为仓库。使用英文版时传入 `en`，然后打开 `docs/demo-vault/en`。Obsidian 首次询问能否加载随演示库提供的插件时，选择信任此演示库。如已进入安全模式，在**设置 → 第三方插件**启用 Deck Office，然后在命令面板执行**恢复推荐布局**。
+
+| 位置 | 可以尝试 |
+|---|---|
+| **工作台** | 点「待开始」或项目名称筛选。从「全部台账」打开独立的任务索引。 |
+| **AgentDeck 全局图谱** | 从命令面板打开，按项目或日期筛选。清除筛选后可见六个项目星系和九十个外围其他任务节点。 |
+| **AgentDeck 局部图谱** | 打开 `ad-nv.8.7` 后，选择文件列表下方的局部图谱页签。切换关联清单，或「在全局图谱中定位」。 |
+| **任务卡进展记录** | 展开 `ad-nv.8.7` 的回执和「暂存命令与回滚锚点」附件，查看虚构的多 Agent 协作。 |
+
+演示卡均为虚构。README 中的活跃办公室使用了专门为截图设置的运行态。要在自己的工作区派发实时任务，请继续方式 B。
 
 ---
 
@@ -63,9 +69,9 @@ node .agentdeck/core/bin/agentdeck.mjs init --lang en
 
 > **小技巧**：如果你在 `.agentdeck/core` 目录执行过 `npm link`，之后在任意目录都可以直接输入 `deck init --lang zh` 或 `agentdeck init --lang zh`。
 >
-> **Hub 与代码仓分离模式（Split Mode）**：想把 Obsidian Vault 放在 `D:\Vaults\AgentDeck`，同时管理位于 `D:\Code\my-app` 的代码仓？加上 `--workspace` 即可：
+> **Hub 与代码仓分离模式（Split Mode）**：想把 Obsidian Vault 放在 `<vault-path>`，同时管理位于 `<repository-path>` 的代码仓？加上 `--workspace` 即可：
 > ```bash
-> deck init --lang zh --project-root D:/Vaults/AgentDeck --workspace D:/Code/my-app
+> deck init --lang zh --project-root <vault-path> --workspace <repository-path>
 > ```
 
 `deck init` 会自动帮你准备好：
@@ -165,11 +171,11 @@ agents:
 | `inboxStyle` | `其他任务/`（`Inbox/`）中无归属任务的编号风格（`"hash"` 或 `"sequential"`）。 |
 | `allowInitZero` | 是否允许以 `.0` 结尾的项目初始化卡（例如 `ad-ex.0`）。 |
 
-> **提示**：修改 `prefix` 只会影响之后新建的卡片；已签发的旧卡保留原编号，并通过 `acceptedPrefixes` 继续保持解析兼容。
+> **提示**：修改 `prefix` 只会影响之后新建的卡片；已签发的旧卡保留原编号，并通过 `acceptedPrefixes` 继续保持解析兼容。对采用 `"hash"` 模式新建的四位随机码卡片（如 `ad-ex.a1b2`），后续执行中可通过 `python -B -X utf8 .agentdeck/agent_dispatch.py handoff --task-dir <hash短号> --code <正式编号>` 定号升级为正式编号，原 hash 短号会自动保留在 `aliases` 中；已有正式编号的卡片不可再次改号。
 
 ---
 
 ## 下一步
 
 - **想用手机或网页端 AI 随时查看进度、下发本地交接单？** 继续阅读 [02 — Tailscale + OAuth 2.1 云端网页接入指南](./02-remote-tailscale.md)。
-- **想了解 SSH 只读探针、回滚锚点、隐私审计与可选 Deck Office？** 阅读 [03 — 进阶运维与安全机制](./03-advanced.md)。
+- **想了解 SSH 只读探针、回滚锚点、隐私审计、交互式图谱工作流与可选 Deck Office？** 阅读 [03 — 进阶运维与安全机制](./03-advanced.md)。

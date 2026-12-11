@@ -1,9 +1,9 @@
 {
   "id": "deck-office",
   "name": "Deck Office",
-  "version": "1.0.0",
+  "version": "0.2.0",
   "minAppVersion": "1.15.1",
-  "description": "Read-only pixel office that shows agent workstations, review state and live run output beside the vault dashboard.",
+  "description": "Pixel office, Workbench, and interactive global and local task graphs for AgentDeck vaults.",
   "author": "AgentDeck",
   "isDesktopOnly": true
 }

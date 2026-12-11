@@ -7,7 +7,7 @@
     "defaultProjectMode": "hierarchical",
     "projectModes": {},
     "inboxStyle": "hash",
-    "allowInitZero": true
+    "allowInitZero": false
   },
   "trivial": {
     "enabled": true,

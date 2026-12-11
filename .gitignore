@@ -23,10 +23,27 @@ node_modules/
 .agentdeck/raw/*
 !.agentdeck/raw/.gitkeep
 .claude/settings.local.json
-.obsidian/workspace.json
-*.local.json
-*.local.yaml
+**/.obsidian/workspace.json
+**/.obsidian/workspace-mobile.json
+!docs/demo-vault/en/.obsidian/workspace.json
+!docs/demo-vault/zh/.obsidian/workspace.json
+*.local.*
 !*.example.json
 !*.example.yaml
 __pycache__/
 *.pyc
+
+# Private cards and Obsidian settings
+/Projects/
+/项目/
+/Inbox/
+/其他任务/
+/Other Tasks/
+.obsidian/plugins/*/data.json
+docs/demo-vault/*/.obsidian/plugins/
+docs/demo-vault/*/.agentdeck/
+/.agentdeck/state/*.db*
+/.agentdeck/state/*.sqlite*
+/.agentdeck/state/*.log*
+/.agentdeck/state/*.tmp
+/docs/assets/.capture/

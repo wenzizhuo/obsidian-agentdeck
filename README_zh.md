@@ -12,7 +12,9 @@
 
 AgentDeck 把你的 **Obsidian** 仓库变成人类可读的工程控制面（**Deck Board**），背后由严谨的本地协调内核（**Deck Core**）与零公网 IP 加密中继网关（**Deck Relay**）驱动。你可以在手机或云端网页 AI 上梳理方案并远程下单，由本机的 `codex`、`claude`、`agy`（Antigravity CLI）、`dsh` 或任意自定义 CLI 在文件租约与回滚锚点保护下安全落地，所有过程与回执自动沉淀在本地纯 Markdown 任务卡中。
 
-> **关于 Deck Office**：`.obsidian/plugins/deck-office/` 是**严格只读、完全可选**的像素办公室侧边栏与遥测 HUD（*Optional HUD*）。不启用它也可以完整运行全部核心调度、安全门禁与云端协同功能。
+![AgentDeck 0.2 工作台](docs/assets/v020-hero.png)
+
+Deck Office 提供插件工作台、关系图谱与像素办公室。Deck Core 可独立运行。
 
 ---
 
@@ -44,6 +46,42 @@ AgentDeck 把你的 **Obsidian** 仓库变成人类可读的工程控制面（**
 
 ---
 
+## v0.2.0 更新
+
+### 插件工作台与推荐布局
+
+工作台按项目组织当前任务，单独收纳静默项目。点击项目或状态数字即可筛选清单。**待开始**按卡片去重统计暂存命令，行内保留命令数量。独立的 `任务索引.base` 继续提供「按项目」和「全部台账」。
+
+首次启用时，Deck Office 将文件列表放在左上，左下同组依次放置 **Agent 办公室、AgentDeck 局部图谱、遥测**。中央固定工作台，右侧栏折叠。已有工作区可从命令面板主动执行**恢复推荐布局**。
+
+### 全局与局部关系图谱
+
+全局图谱将项目主星及分支排在外围「其他任务」小行星带内。可按项目和日期筛选、拖动保存项目中心，单击任务星点就能打开对应卡片。
+
+![六个项目星系与九十个外围其他任务节点](docs/assets/v020-global-graph.png)
+
+局部图谱随当前笔记切换，复用全局坐标。望远镜聚光灯突出当前任务和邻近关系，可查看底部单行读数，也可切换整页清单。**在全局图谱中定位**会打开对应的全局节点。
+
+![聚焦帧图迁移及相邻节点的局部图谱](docs/assets/v020-local-graph.png)
+
+### Deck Office 与任务回执
+
+像素办公室展示 Agent 的工位、会议和休息状态。打开详情可查看实时输出，并跳转当前任务卡。
+
+![Deck Office 活跃工位与 Codex 实时输出](docs/assets/v020-office.png)
+
+任务卡保留 Web 规划、受限范围的本机派单、Contract v1 回执和人工复核记录。示范卡包含待核准的回放命令及对应回滚锚点。截图全部取自虚构演示库。
+
+![示范任务卡概览与关联脉络](docs/assets/v020-task-card.png)
+
+![多 Agent 回执、暂存命令与回滚锚点](docs/assets/v020-task-history.png)
+
+### 项目初始化与稳定性
+
+`deck project init` 可注册工作区并建立项目枢纽。用随机短号创建的卡片可通过 `handoff --code` 定为正式编号，原编号保留为别名。本版还过滤 SQLite 孤儿镜像、原位刷新子 Agent 回执、恢复可读的 Claude 错误信息，并兼容已有演示之外的目录与旧遥测页签。详见 [v0.2.0 变更日志](./CHANGELOG.md)。
+
+---
+
 ## 工程安全闭环
 
 <picture>
@@ -59,19 +97,21 @@ AgentDeck 把你的 **Obsidian** 仓库变成人类可读的工程控制面（**
 4. **Rollback Anchor（回滚锚点）** — 执行前记录 Git patch/commit 或文件系统快照，随时可通过 `deck rollback` 预览并一键还原。
 5. **Independent Verification（独立核验）** — 依赖所有者白名单 `checks.json`（`run_check`）、Contract v1 结构化回执及发布前 `deck audit-privacy` 零告警门禁。
 
+两个控制项在设计上彼此独立：批准一条**暂存命令**不会生成回滚锚点，执行一次**回滚**也不会批准或运行暂存命令。两者是分开的人工决定。
+
 ---
 
 ## 5 分钟快速上手
 
-### 1. 直接打开内置脱敏 Demo Vault 体验
-克隆仓库后，在 Obsidian 中直接打开 `docs/demo-vault/zh`（或英文版 `docs/demo-vault/en`），并在 *设置 → 外观 → CSS 代码片段* 开启 **`agentdeck-visual`**，即可立刻查看覆盖 `in_progress`、`async`、`completed`、`blocked` 四种状态的真实工程卡片。
+### 1. 打开虚构演示库
+在仓库根目录运行 `node docs/demo-vault/prepare.mjs zh`，然后在 Obsidian 打开 `docs/demo-vault/zh`。英文版使用 `en`。首次启用插件的步骤见[演示导览](./docs/zh/01-quick-start.md)。
 
 ### 2. 初始化你自己的控制面
 环境要求：**Node.js >= 24**、**Python >= 3.10**（安装 `PyYAML`）、**Git**、**Obsidian** 以及至少一个已安装的 Agent CLI（`codex`、`claude`、`agy`、`dsh`）。
 
 ```bash
-git clone https://github.com/wenzizhuo/obsidian-agentdeck.git
-cd obsidian-agentdeck
+git clone <repository-url>
+cd <repository-directory>
 npm --prefix .agentdeck/core install
 
 # 初始化中文工作台（工作台.md、项目/、其他任务/、任务索引.base）
@@ -81,15 +121,21 @@ node .agentdeck/core/bin/agentdeck.mjs init --lang zh
 node .agentdeck/core/bin/agentdeck.mjs init --lang en
 ```
 
+如果想把 Vault 与代码仓分开放，可一次传入两个根目录：
+
+```bash
+deck init --lang zh --project-root <vault-path> --workspace <repository-path>
+```
+
 ---
 
 ## 三层阶梯教程
 
 | 层级 | 中文指南 | English | 内容涵盖 |
 |---|---|---|---|
-| **第一层：本地入门** | [01-quick-start.md](./docs/zh/01-quick-start.md) | [01-quick-start.md](./docs/en/01-quick-start.md) | Obsidian + CLI 5 分钟接入、Demo Vault、自定义 `agents.yaml` 与可配置 `numbering` 编号规则 |
+| **第一层：本地入门** | [01-quick-start.md](./docs/zh/01-quick-start.md) | [01-quick-start.md](./docs/en/01-quick-start.md) | Obsidian + CLI 接入、Demo Vault 导览、自定义 `agents.yaml`、`numbering` 编号规则与 hash 定号流程 |
 | **第二层：云端协同** | [02-remote-tailscale.md](./docs/zh/02-remote-tailscale.md) | [02-remote-tailscale.md](./docs/en/02-remote-tailscale.md) | Tailscale Serve/Funnel 配置、内置 OAuth 2.1 鉴权、后台守护启动与网页端接力 |
-| **第三层：进阶运维** | [03-advanced.md](./docs/zh/03-advanced.md) | [03-advanced.md](./docs/en/03-advanced.md) | SSH 远端只读探针、`checks.json` 审批检查、回滚锚点、隐私审计与可选 Deck Office HUD |
+| **第三层：进阶运维** | [03-advanced.md](./docs/zh/03-advanced.md) | [03-advanced.md](./docs/en/03-advanced.md) | SSH 远端只读探针、`checks.json` 审批检查、回滚锚点、隐私审计、交互式图谱工作流与可选 Deck Office HUD |
 | **参与贡献** | — | [CONTRIBUTING.md](./CONTRIBUTING.md) | 回归测试门禁、脱敏规范与 PR 提交流程 |
 
 ---

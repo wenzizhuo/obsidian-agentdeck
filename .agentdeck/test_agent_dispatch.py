@@ -26,7 +26,8 @@ AGENT_ENV = dict.fromkeys((
 def run_in_test_hub(root, arguments):
     """Keep the production CLI and command assembly, replacing only the agent executable."""
     root = Path(root)
-    labels = dispatch.DECK_LABELS[dispatch.card_codes.resolve_deck_lang(root, root)]
+    lang = dispatch.card_codes.resolve_deck_lang(root, root)
+    labels = dispatch.DECK_LABELS[lang]
     command = dispatch.agent_command
 
     def stub_command(*args):
@@ -34,7 +35,7 @@ def run_in_test_hub(root, arguments):
 
     with patch.object(dispatch.card_codes, "ROUTES", {"codes": {"Example Project": "ex", "信号与系统实验": "sig"}, "aliases": {}}), patch.multiple(
         dispatch, HUB_ROOT=root, META_DIR=root / ".agentdeck", RAW_ROOT=root / ".agentdeck/raw",
-        PROJECTS_ROOT=root / labels["projects"], OTHER_TASKS_ROOT=root / labels["inbox"], LABELS=labels,
+        PROJECTS_ROOT=root / labels["projects"], OTHER_TASKS_ROOT=root / dispatch.card_codes.resolve_inbox_folder(root, lang), LABELS=labels,
         ROUTING={"projectParent": str(root / "业务仓"), "roots": {"信号与系统实验": str(root / "课程实验")}, "aliases": {"EX": "Example Project"}},
         resolve_cli=lambda agent: agent, agent_command=stub_command, check_git_context=lambda cwd: (False, ""),
     ):
@@ -213,6 +214,9 @@ class DispatchTests(unittest.TestCase):
                 return engine.reserve(db, task, project, numbering=numbering, **args)["code"]
 
         with patch.object(engine, "ROUTES", routes):
+            with self.assertRaisesRegex(ValueError, "allowInitZero"):
+                reserve("zero-default", "Example Project", explicit_code=".0")
+            policy.write_text(json.dumps({"numbering": {"allowInitZero": True}}), encoding="utf-8")
             self.assertEqual(reserve("legacy", "Example Project", explicit_code=".0"), "ad-ex.0")
             self.assertEqual(reserve("manual", "Example Project", explicit_code="7.5.s10"), "ad-ex.7.5.10")
             (project / "ad-ex.7.5.10_Manual.md").write_text(
@@ -226,6 +230,11 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(reserve("next", "Example Project"), "deck-ex.8")
             with self.assertRaisesRegex(ValueError, "allowInitZero"):
                 reserve("zero", "Example Project", explicit_code=".0")
+            # Sub-segment 0 (e.g. 1.4.0.1) is allowed even when top-level allowInitZero is False,
+            # while leading-zero segments like 1.04 stay rejected.
+            self.assertEqual(reserve("sub-zero", "Example Project", explicit_code="1.4.0.1"), "deck-ex.1.4.0.1")
+            with self.assertRaisesRegex(ValueError, "allowInitZero"):
+                reserve("leading-zero", "Example Project", explicit_code="1.04")
             self.assertEqual(reserve("child", "Example Project", parent_id="manual"), "deck-ex.7.5.10.1")
             (project / "deck-ex.7.5.10.1_Child.md").write_text(
                 "---\ntask_id: child\ncode: deck-ex.7.5.10.1\nparent: ad-ex.7.5.10\n---\n", encoding="utf-8"
@@ -234,7 +243,21 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(engine.lookup(self.root, "deck-ex.7.5.10.1")["depth"], 2)
             self.assertEqual(reserve("flat-parent", "Flat"), "deck-flat.1")
             self.assertEqual(reserve("flat-child", "Flat", parent_id="flat-parent"), "deck-flat.2")
-            self.assertRegex(reserve("hash", "Hashed"), r"^deck-hashed\.[a-z0-9]{4,5}$")
+            with self.assertRaisesRegex(ValueError, "不能改为"):
+                reserve("flat-parent", "Flat", explicit_code="9")
+            hash_code = reserve("hash", "Hashed")
+            self.assertRegex(hash_code, r"^deck-hashed\.[a-z0-9]{4,5}$")
+            numbering = engine.load_numbering(self.root)
+            with engine.registry(self.root) as db:
+                engine.sync_disk(db, self.root, numbering)
+                recoded = engine.reserve(db, "hash", "Hashed", explicit_code="8.3", numbering=numbering)
+            self.assertEqual(recoded["code"], "deck-hashed.8.3")
+            self.assertEqual(recoded["aliases"], [hash_code])
+            self.assertEqual(reserve("hash", "Hashed", explicit_code="8.3"), "deck-hashed.8.3")
+            with self.assertRaisesRegex(ValueError, "不能改为"):
+                reserve("hash", "Hashed", explicit_code="8.4")
+            with self.assertRaisesRegex(ValueError, "重复的任务短号"):
+                reserve("hash-other", "Hashed", explicit_code="8.3")
             self.assertEqual(reserve("inbox"), "deck-1")
 
         with patch.object(engine, "ROUTES", {"aliases": {}, "codes": {"First": "duplicate", "Second": "DUPLICATE"}}):
@@ -517,6 +540,25 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(other.parent.name, "信号与系统实验")
         self.assertEqual(other.name, "ad-sig.1_课程报告.md")
 
+    def test_other_tasks_remains_writable_and_both_inboxes_can_promote(self):
+        project = self.root / "业务仓/EX"
+        project.mkdir(parents=True)
+        artifact = project / "交付.md"
+        artifact.write_text("Done", encoding="utf-8")
+        old_card = Path(self.cli("init", "--title", "旧收件任务", "--workspace", str(project)).stdout.strip())
+        self.assertEqual(old_card.parent, self.root / "其他任务")
+        alternate = self.root / "Other Tasks"
+        alternate.mkdir()
+        new_card = Path(self.cli("init", "--title", "沿用原收件目录", "--workspace", str(project)).stdout.strip())
+        self.assertEqual(new_card.parent, alternate)
+        self.assertIn("Other Tasks", new_card.read_text(encoding="utf-8"))
+
+        for path in (new_card, old_card):
+            self.cli("handoff", "--task-dir", str(path), "--written-file", str(artifact))
+            self.assertFalse(path.exists())
+        promoted = list((self.root / "项目/Example Project").glob("ad-ex.*.md"))
+        self.assertEqual(len(promoted), 2)
+
     def test_short_codes_project_misc_and_parent_references(self):
         project = self.root / "业务仓/EX"
         future = self.root / "业务仓/新项目"
@@ -585,6 +627,45 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(dispatch.fields(first)["parent"], original)
         self.assertEqual(dispatch.fields(second)["parent"], promoted_code)
         self.assertEqual(json.loads(self.cli("status", "--task-dir", original).stdout)["transcript"], str(promoted))
+
+    def test_hashed_project_card_recodes_on_handoff_and_preserves_alias(self):
+        state = self.root / ".agentdeck" / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "card-policy.json").write_text(json.dumps({
+            "numbering": {
+                "defaultProjectMode": "sequential",
+                "projectModes": {"Example Project": "hash"},
+            }
+        }), encoding="utf-8")
+        project = self.root / "业务仓/EX"
+        project.mkdir(parents=True)
+        (project / "交付.md").touch()
+        card = Path(self.cli(
+            "init", "--workspace", str(project), "--title", "哈希定号",
+            "--written-file", "交付.md",
+        ).stdout.strip())
+        hash_code = dispatch.fields(card)["code"]
+        self.assertRegex(hash_code, r"^ad-ex\.[a-z0-9]{4,5}$")
+
+        self.cli("handoff", "--task-dir", hash_code, "--code", "8.3", "--done", "已定号为 8.3")
+        recoded = card.parent / "ad-ex.8.3_哈希定号.md"
+        self.assertTrue(recoded.is_file())
+        self.assertFalse(card.exists())
+        fields = dispatch.fields(recoded)
+        self.assertEqual(fields["code"], "ad-ex.8.3")
+        self.assertEqual(dispatch.card_codes.read_header(recoded)["aliases"], [hash_code])
+        self.assertIn('<span class="ad-code">ad-ex.8.3</span>', recoded.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(self.cli("status", "--task-dir", hash_code).stdout)["transcript"], str(recoded))
+        self.assertEqual(json.loads(self.cli("status", "--task-dir", "ad-ex.8.3").stdout)["transcript"], str(recoded))
+        self.cli("handoff", "--task-dir", "ad-ex.8.3", "--code", "8.4", returncode=1)
+
+        course = self.root / "课程实验"
+        course.mkdir(parents=True)
+        (course / "报告.md").write_text("ok", encoding="utf-8")
+        sig1 = Path(self.cli("init", "--workspace", str(course), "--title", "单号一", "--written-file", "报告.md").stdout.strip())
+        sig2 = Path(self.cli("init", "--workspace", str(course), "--title", "单号二", "--parent", dispatch.fields(sig1)["code"]).stdout.strip())
+        self.assertEqual(sig1.name, "ad-sig.1_单号一.md")
+        self.assertEqual(sig2.name, "ad-sig.2_单号二.md")
 
     def test_interrupted_dispatch_requires_recovery_and_restores_session(self):
         proc = self.start_agent("wait for release")
@@ -1630,6 +1711,7 @@ class DispatchTests(unittest.TestCase):
                 self.assertIn("<!-- ad:sub:sub-1 -->", rendered)
                 self.assertIn("<!-- ad:sub:sub-2 -->", rendered)
                 self.assertRegex(rendered, r'### Subagent 1\n\n<div class="ad-receipt" data-status="done_with_followups">[^\n]+</div>\n\nAuto child finished\.')
+                self.assertRegex(rendered, r'### Subagent 2\n\n<div class="ad-receipt" data-status="done">[^\n]+</div>\n\nok 2')
                 self.assertIn("> [!ad-reply]- Reply\n> **DONE_WITH_FOLLOWUPS** · `REVIEW`", rendered)
                 self.assertIn("转派", rendered)
                 self.assertIn("sid-1", rendered)
@@ -1661,16 +1743,16 @@ class DispatchTests(unittest.TestCase):
                 );
                 """
             )
-            now = "2026-12-01T03:00:00Z"
+            now = "2026-12-06T16:30:37.721Z"
             conn.execute(
-                "INSERT INTO tasks (id, agent, status, prompt, result, session_id, observed_model, effort, permission, changed_files_json, log_path, created_at) "
-                "VALUES ('child-bf-1', 'codex', 'completed', 'Backfilled prompt text', '[DONE | RESEARCH]\n**FACT**\nBackfilled reply text', 'sid-bf-1', 'gpt-6.2-sol', 'high', 'read-only', '[\"src/a.ts\"]', '', ?)",
+                "INSERT INTO tasks (id, agent, status, prompt, observed_model, permission, log_path, created_at) "
+                "VALUES ('child-bf-1', 'codex', 'running', 'Backfilled prompt text', 'initial-model', 'read-only', '', ?)",
                 (now,),
             )
             conn.execute(
-                "INSERT INTO task_runs (task_id, agent, model, effort, status, started_at, finished_at) "
-                "VALUES ('child-bf-1', 'codex', 'gpt-6.2-sol', 'high', 'completed', ?, ?)",
-                (now, now),
+                "INSERT INTO task_runs (task_id, agent, status, started_at) "
+                "VALUES ('child-bf-1', 'codex', 'running', ?)",
+                (now,),
             )
             conn.commit()
             conn.close()
@@ -1691,22 +1773,114 @@ class DispatchTests(unittest.TestCase):
             )
             with mock.patch.object(dispatch, "HUB_ROOT", self.root):
                 dispatch.cmd_subagent(s_args)
+            running = self.summary.read_text(encoding="utf-8")
+            self.assertRegex(running, r'### Subagent 1\n\n<div class="ad-receipt" data-status="running">[^\n]+</div>')
+            self.assertIn('<span class="ad-receipt-status">RUNNING</span>', running)
+            self.assertRegex(running, r"\*\*执行边界\*\*：[^\n]+ · `running`")
+            self.assertNotIn("exit 1", running)
+            self.assertIn("`initial-model`", running)
+            self.task_cli("handoff", "--status", "in_progress", "--log", "Newer controller round")
+
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(
+                    "UPDATE tasks SET status='completed', result=?, session_id='sid-bf-1', observed_model='gpt-6.2-sol', "
+                    "effort='high', changed_files_json=? WHERE id='child-bf-1'",
+                    ('[DONE | READ-ONLY AUDIT]\n**FACT**\nBackfilled reply text\nFull audit evidence.', '["src/a.ts"]'),
+                )
+                conn.execute(
+                    "UPDATE task_runs SET status='completed', finished_at=?, usage_json=? WHERE task_id='child-bf-1'",
+                    ("2026-12-07T00:30:40.021+08:00", '{"inputTokens":123,"cachedInputTokens":45,"outputTokens":67}'),
+                )
+            conn.close()
+            with mock.patch.object(dispatch, "HUB_ROOT", self.root):
+                dispatch.cmd_subagent(s_args)
             rendered = self.summary.read_text(encoding="utf-8")
             self.assertIn("### Subagent 1", rendered)
-            self.assertIn("> [!ad-model] 协同模型", rendered)
+            self.assertRegex(rendered, r"(?m)^> - \*\*Subagent 1\*\*：`Codex` · `gpt-6\.2-sol` · `high` · `✓ 2\.3s`$")
+            self.assertNotIn("`initial-model`", rendered)
             self.assertIn("<!-- ad:sub:child-bf-1 -->", rendered)
+            _, rendered_history = dispatch.split_card(rendered)
+            newer, older = rendered_history.split("\n---\n", 1)
+            self.assertIn("Newer controller round", newer)
+            self.assertNotIn("<!-- ad:sub:child-bf-1 -->", newer)
+            self.assertIn("Controller round", older)
+            self.assertIn("<!-- ad:sub:child-bf-1 -->", older)
             self.assertIn("Backfilled prompt text", rendered)
-            self.assertIn("Backfilled reply text", rendered)
             self.assertRegex(rendered, r'### Subagent 1\n\n<div class="ad-receipt" data-status="done">[^\n]+</div>\n\nBackfilled reply text')
-            self.assertIn("> [!ad-reply]- Reply\n> **DONE** · `RESEARCH`\n>\n> **FACT**", rendered)
-            self.assertNotIn("[DONE | RESEARCH]", rendered)
+            self.assertIn("> [!ad-reply]- Reply\n> **DONE** · `READ-ONLY AUDIT`\n>\n> **FACT**", rendered)
+            self.assertIn("> Full audit evidence.", rendered)
+            self.assertIn("输入 `123`（缓存命中 `45`）· 输出 `67` tokens", rendered)
+            self.assertIn("`exit 0 · 2.3s`", rendered)
             self.assertIn("sid-bf-1", rendered)
             # Re-running cmd_subagent with the same child_task_id must be idempotent.
             with mock.patch.object(dispatch, "HUB_ROOT", self.root):
                 dispatch.cmd_subagent(s_args)
             rendered_again = self.summary.read_text(encoding="utf-8")
+            self.assertEqual(rendered_again, rendered)
             self.assertEqual(rendered_again.count("<!-- ad:sub:child-bf-1 -->"), 1)
             self.assertNotIn("### Subagent 2", rendered_again)
+
+    def test_subagent_refreshes_a_second_receipt_in_place(self):
+        self.task_cli("handoff", "--status", "in_progress", "--log", "Controller round")
+        child = {"id": "child-review", "agent": "claude", "status": "completed", "prompt": "Review the changes",
+                 "result": "[DONE_WITH_FOLLOWUPS | AUDIT]\nInitial findings."}
+        args = dispatch.build_parser().parse_args(["subagent", "--task-dir", str(self.summary), "--child-task-id", child["id"]])
+        with patch.object(dispatch, "HUB_ROOT", self.root), patch.object(dispatch, "load_child_task_record", return_value=child):
+            self.assertEqual(dispatch.cmd_subagent(args), 0)
+            self.assertIn('data-status="done_with_followups"', self.summary.read_text(encoding="utf-8"))
+            child["result"] = "[DONE | RE-VERIFY]\nFindings resolved."
+            self.assertEqual(dispatch.cmd_subagent(args), 0)
+        rendered = self.summary.read_text(encoding="utf-8")
+        self.assertRegex(rendered, r'### Subagent 1\n\n<div class="ad-receipt" data-status="done">[^\n]+</div>\n\nFindings resolved\.')
+        self.assertIn("> **DONE** · `RE-VERIFY`", rendered)
+        self.assertNotIn("Initial findings.", rendered)
+        self.assertEqual(rendered.count("<!-- ad:sub:child-review -->"), 1)
+        self.assertNotIn("### Subagent 2", rendered)
+
+    def test_inline_child_refresh_renders_clean_failure_and_keeps_controller_content(self):
+        child = {
+            "id": "child-inline", "agent": "claude", "status": "failed", "prompt": "Inspect the model",
+            "error": "claude exited with code 1. See ../../../runs/dispatch.jsonl.log. API Error: 400 Invalid model.",
+        }
+        args = dispatch.build_parser().parse_args(["subagent", "--task-dir", str(self.summary), "--child-task-id", child["id"]])
+        for previous_summary in ("", dispatch.format_child_status_summary("", status="running")):
+            with self.subTest(previous_summary=bool(previous_summary)):
+                summary, _ = dispatch.split_card(self.summary.read_text(encoding="utf-8"))
+                history = "\n\n".join(filter(None, (
+                    "## 2026-12-06 16:30:00",
+                    "> [!ad-model] 协同模型\n> - **总控**：`Codex`\n> - **Subagent 1**：`Claude Code` · `…`",
+                    "- Controller progress.",
+                    previous_summary,
+                    "<!-- ad:sub:child-inline -->",
+                    "> [!ad-dispatch]- Prompt\n> Old prompt.",
+                    "> [!ad-reply]- Reply\n> Old reply.",
+                    "> [!ad-trace]- 过程细节\n> Old trace.",
+                    "Other round content.",
+                )))
+                self.summary.write_text(dispatch.join_card(summary, history), encoding="utf-8")
+                with patch.object(dispatch, "HUB_ROOT", self.root), patch.object(dispatch, "load_child_task_record", return_value=child):
+                    self.assertEqual(dispatch.cmd_subagent(args), 0)
+                rendered = self.summary.read_text(encoding="utf-8")
+                self.assertRegex(rendered, r'<div class="ad-receipt" data-status="failed">[^\n]+</div>\n\nAPI Error: 400 Invalid model\.\n')
+                self.assertIn('<span class="ad-receipt-mode">EXEC</span>', rendered)
+                self.assertIn("> - **Subagent 1**：`Claude Code` · `×`", rendered)
+                self.assertIn("`exit 1`", rendered)
+                self.assertIn("Controller progress.", rendered)
+                self.assertIn("Other round content.", rendered)
+                self.assertNotIn("Old trace.", rendered)
+                self.assertNotIn('data-status="running"', rendered)
+                self.assertNotIn("### Subagent", rendered)
+                self.assertEqual(rendered.count("<!-- ad:sub:child-inline -->"), 1)
+
+    def test_format_duration_seconds_supports_iso_offsets_and_legacy_timestamps(self):
+        for start, finish, expected in (
+            ("2026-12-06T16:30:37.721Z", "2026-12-06T16:30:39.041Z", "1.3s"),
+            ("2026-12-06T16:30:37.721Z", "2026-12-07T00:30:39.041+08:00", "1.3s"),
+            ("2026-12-06 16:30:37", "2026-12-06 16:30:39", "2.0s"),
+            ("2026-12-06T16:30:37.721Z", "", ""),
+        ):
+            with self.subTest(start=start, finish=finish):
+                self.assertEqual(dispatch._format_duration_seconds(start, finish), expected)
 
     def test_reference_config_is_model_neutral_and_web_single_subagent_renders(self):
         for agent in ("codex", "claude", "antigravity", "dsh"):

@@ -63,15 +63,37 @@
       "projectActive": "Active",
       "projectHuman": "Needs Attention",
       "latest": "Latest",
-      "title": "Dashboard",
-      "projectHeading": "Projects"
+      "projectHeading": "Projects",
+      "currentHeading": "Current Tasks",
+      "recentHeading": "Recent Activity",
+      "dashboardFallback": "Open the task ledger to browse current tasks and recent activity.",
+      "byProject": "By Project"
+    },
+    "projectHub": {
+      "backToDashboard": "Dashboard",
+      "projectLedger": "By Project",
+      "initHeading": "Project Overview & Initialization",
+      "codeLabel": "Project Code",
+      "codeHint": " (tasks start at {sample})",
+      "workspaceLabel": "Workspace",
+      "initializedLabel": "Initialized",
+      "goalLabel": "Goal & Scope",
+      "notesLabel": "Initialization Notes",
+      "emptyPlaceholder": "Add project goal, workspace notes, or initialization context here. Preserved across automatic refreshes.",
+      "activeHeading": "Active & Open Tasks",
+      "emptyActive": "No active tasks in this project.",
+      "archiveHeading": "Closed Archive ({count})",
+      "total": "Total",
+      "active": "Active",
+      "human": "Needs Attention",
+      "async": "Running Externally",
+      "closed": "Closed"
     },
     "bases": {
       "name": "Task",
       "status": "Status",
       "project": "Project",
-      "updated": "Updated",
-      "age": "Days Since Update"
+      "updated": "Updated"
     },
     "callouts": {
       "goal": "Goal",
@@ -170,15 +192,37 @@
       "projectActive": "活跃",
       "projectHuman": "待处理",
       "latest": "最近",
-      "title": "工作台",
-      "projectHeading": "项目"
+      "projectHeading": "项目阵地",
+      "currentHeading": "当前任务",
+      "recentHeading": "近期动态",
+      "dashboardFallback": "打开任务台账可查看当前任务和近期动态。",
+      "byProject": "按项目"
+    },
+    "projectHub": {
+      "backToDashboard": "工作台",
+      "projectLedger": "按项目台账",
+      "initHeading": "项目初始化与概况",
+      "codeLabel": "项目代号",
+      "codeHint": "（新任务从 {sample} 起）",
+      "workspaceLabel": "工作区",
+      "initializedLabel": "初始化日期",
+      "goalLabel": "核心目标与范围",
+      "notesLabel": "初始化记录",
+      "emptyPlaceholder": "在此补充项目目标、工作区约定或初始化背景；自动刷新统计与任务列表时会完整保留此区域。",
+      "activeHeading": "当前与待办任务",
+      "emptyActive": "当前项目暂无活跃或待办任务。",
+      "archiveHeading": "已结案归档（{count}）",
+      "total": "总计",
+      "active": "推进中",
+      "human": "待处理",
+      "async": "外部运行",
+      "closed": "已结案"
     },
     "bases": {
       "name": "任务",
       "status": "状态",
       "project": "项目",
-      "updated": "更新",
-      "age": "更新天数"
+      "updated": "更新"
     },
     "callouts": {
       "goal": "核心目标",

@@ -23,6 +23,7 @@ Run these commands from the AgentDeck project root. Use the workspace path for s
 | `deck audit-untracked` / `deck audit-privacy --scope git` | Inspect work coverage and scan for private material. |
 | `deck rollback <ref> --dry-run` | Preview restoration from a rollback anchor. |
 | `deck telemetry` | Inspect routing evidence. |
+| `deck project init <name> [--code <code>] [--workspace <dir>] [--goal <text>]` | Initialize a project hub card and routing (no separate `.0`/`.1` init task). |
 | `deck workbench refresh` | Rebuild workbench summaries. |
 
 The adapter registry is `agents.yaml`. Put local overrides in `agents.local.yaml` and use `deck agents` to inspect the effective registry.
@@ -34,7 +35,7 @@ Prefix each operation below with `python -B -X utf8 .agentdeck/agent_dispatch.py
 | Operation | Use |
 |---|---|
 | `init --workspace <dir> --title <title> --status <status>` | Create a card. |
-| `handoff --task-dir <ref> --status <status>` | Update the card and record a checkpoint. |
+| `handoff --task-dir <ref> --status <status> [--code <num>]` | Update the card, record a checkpoint, and optionally finalize a hash code to a numbered code. |
 | `subagent --task-dir <ref> --child-task-id <id>` | Attach a delegated run to its master card. |
 | `stage --task-dir <ref> --command <cmd> --purpose <reason>` | Stage a command for a card. |
 | `list --status <status>` | List cards filtered by state. |

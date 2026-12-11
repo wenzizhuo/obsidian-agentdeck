@@ -1,4 +1,4 @@
-import { deckLabels, resolveDeckLang, type DeckLabels } from "../core/i18n.js";
+import { deckLabels, resolveDeckLang, resolveInboxFolder, type DeckLabels } from "../core/i18n.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -605,7 +605,7 @@ function buildNewPlanningCard(params: {
   const relationsBlock = renderRelationsFromFrontmatter(meta, params.obsidianDir, params.taskId);
   const workspaceName = params.workspacePath?.replaceAll("\\", "/").replace(/\/+$/, "").split("/").at(-1) ?? "";
   const metaRow = [
-    `<span><b>${labels.project}</b> ${htmlEscapeText(params.projectName ?? labels.inbox)}</span>`,
+    `<span><b>${labels.project}</b> ${htmlEscapeText(params.projectName ?? resolveInboxFolder(params.obsidianDir, labels === deckLabels.en ? "en" : "zh"))}</span>`,
     `<span><b>${labels.status}</b> ${labels.statusLabels.open.slice(2)}</span>`,
     `<span><b>${labels.updated}</b> ${formatCardMetaStamp(params.nowIso)}</span>`,
     ...(workspaceName ? [`<span title="${htmlEscapeText(params.workspacePath ?? "")}"><b>${labels.workspace}</b> ${htmlEscapeText(workspaceName)}</span>`] : []),
@@ -1190,7 +1190,7 @@ export function registerRemoteWriteTools(
         const labels = defaultLabels;
         const folderRel = resolvedProjectName
           ? `${labels.projects}/${safeFileSegment(resolvedProjectName, labels.project)}`
-          : labels.inbox;
+          : resolveInboxFolder(config.obsidianDir, labels === deckLabels.en ? "en" : "zh");
         const fileName = `${reserved.code}_${safeFileSegment(sanitizedTitle, "任务")}.md`;
         const relativePath = `${folderRel}/${fileName}`;
         const realVault = existsSync(config.obsidianDir)

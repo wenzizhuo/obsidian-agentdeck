@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import dictionaries from "./i18n.json" with { type: "json" };
 
@@ -34,7 +34,17 @@ export function resolveDeckLang(options: {
     const { dashboard, projects, inbox } = deckLabels[lang];
     if ([dashboard, projects, inbox].some(name => existsSync(join(vault, name)))) return lang;
   }
+  if (resolveInboxFolder(vault, "zh") === alternateInboxFolder) return "zh";
   return options.fallback ?? "zh";
 }
 
-export const cardFolders = [...new Set(Object.values(deckLabels).flatMap(({ projects, inbox }) => [projects, inbox]))];
+const alternateInboxFolder = "Other Tasks";
+
+// Existing Chinese vaults use this folder for writes as well as discovery.
+export function resolveInboxFolder(vaultRoot: string, lang: DeckLang): string {
+  const existing = lang === "zh" && statSync(join(vaultRoot, alternateInboxFolder), { throwIfNoEntry: false })?.isDirectory();
+  return existing ? alternateInboxFolder : deckLabels[lang].inbox;
+}
+
+export const inboxFolders = [...Object.values(deckLabels).map(({ inbox }) => inbox), alternateInboxFolder];
+export const cardFolders = [...Object.values(deckLabels).map(({ projects }) => projects), ...inboxFolders];

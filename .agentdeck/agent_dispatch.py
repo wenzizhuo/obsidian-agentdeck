@@ -39,9 +39,10 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt"
 META_DIR = HUB_ROOT / ".agentdeck"
 RAW_ROOT = META_DIR / "raw"
 DECK_LABELS = card_codes.DECK_LABELS
-LABELS = DECK_LABELS[card_codes.resolve_deck_lang(HUB_ROOT, _OBSIDIAN_ROOT)]
+VAULT_LANG = card_codes.resolve_deck_lang(HUB_ROOT, _OBSIDIAN_ROOT)
+LABELS = DECK_LABELS[VAULT_LANG]
 PROJECTS_ROOT = _OBSIDIAN_ROOT / LABELS["projects"]
-OTHER_TASKS_ROOT = _OBSIDIAN_ROOT / LABELS["inbox"]
+OTHER_TASKS_ROOT = _OBSIDIAN_ROOT / card_codes.resolve_inbox_folder(_OBSIDIAN_ROOT, VAULT_LANG)
 SUMMARY_NAMES = tuple(labels["summary"] for labels in DECK_LABELS.values())
 TRANSCRIPT_NAMES = tuple(labels["transcript"] for labels in DECK_LABELS.values())
 PROGRESS_HEADINGS = "|".join(re.escape(value) for value in (
@@ -743,7 +744,9 @@ def style_card_summary(summary: str) -> str:
     status_text = labels.get(status, status)
     if status in STATUS_LABELS and " " in status_text:
         status_text = status_text.split(" ", 1)[1]
-    parts = [(card_labels["project"], project if project and project != "null" else card_labels["inbox"], ""),
+    card_lang = "en" if card_labels is DECK_LABELS["en"] else "zh"
+    inbox = card_codes.resolve_inbox_folder(OTHER_TASKS_ROOT.parent, card_lang)
+    parts = [(card_labels["project"], project if project and project != "null" else inbox, ""),
              (card_labels["status"], status_text, ""), (card_labels["updated"], stamp, ""),
              (card_labels["workspace"], workspace.rstrip("/").rsplit("/", 1)[-1], workspace)]
     row = "".join(
@@ -860,9 +863,10 @@ def extract_overview_focus(body: str, status: str) -> str:
 
 
 def cards():
-    for labels in DECK_LABELS.values():
-        yield from (PROJECTS_ROOT.parent / labels["projects"]).glob("*/*.md")
-        yield from (OTHER_TASKS_ROOT.parent / labels["inbox"]).glob("*.md")
+    for folder in card_codes.PROJECT_FOLDERS:
+        yield from (PROJECTS_ROOT.parent / folder).glob("*/*.md")
+    for folder in card_codes.INBOX_FOLDERS:
+        yield from (OTHER_TASKS_ROOT.parent / folder).glob("*.md")
 
 
 def fields(path: Path) -> dict[str, str]:
@@ -1118,6 +1122,56 @@ def attach_subagent_structured(
     return f"{prefix}{head}\n\n" + "\n\n".join(sub_parts) + f"{tail}\n"
 
 
+def update_subagent_by_id(history: str, child_id: str, sub_line: str, body: str) -> str | None:
+    """Refresh a backfilled child in its original round, if already attached."""
+    marker = re.search(rf"(?m)^<!--[ \t]*ad:sub:{re.escape(child_id)}[ \t]*-->[ \t]*$", history)
+    if not marker:
+        return None
+
+    boundaries = re.compile(r"(?m)^(?:### Subagent (?P<index>\d+)[^\n]*|(?P<round>## [^\n]*)|---[ \t]*$)")
+    section = round_heading = None
+    for boundary in boundaries.finditer(history, 0, marker.start()):
+        section = boundary
+        if boundary["round"]:
+            round_heading = boundary
+        elif not boundary["index"]:
+            round_heading = None
+    section_start = section.end() if section else 0
+    next_section = boundaries.search(history, marker.end())
+    section_end = next_section.start() if next_section else len(history)
+    index = section["index"] if section else None
+    if index:
+        before_marker = history[section_start:marker.start()]
+        start = section_start + len(before_marker) - len(before_marker.lstrip())
+        end = start + len(history[start:section_end].rstrip())
+    else:
+        # Inline children follow the controller's content, so only replace their
+        # receipt (when present), marker, and contiguous child callouts.
+        capsule = re.search(
+            r'(?m)^<div class="ad-receipt" [^\n]*</div>\n+(?:[^\n]+\n+)?\Z',
+            history[section_start:marker.start()],
+        )
+        start = section_start + capsule.start() if capsule else marker.start()
+        end = marker.end()
+        child_callout = re.compile(
+            r"\s*^> \[!ad-(dispatch|reply|trace)\][^\n]*(?:\n>[^\n]*)*", re.M,
+        )
+        while callout := child_callout.match(history, end, section_end):
+            end = callout.end()
+            if callout[1] == "trace":
+                break
+
+    before = history[:start]
+    if round_heading:
+        model_box = re.compile(r"(?m)^> \[!ad-model\] 协同模型(?:\n> [^\n]*)+")
+        model_row = re.compile(rf"(?m)^> - \*\*Subagent {index or 1}\*\*：[^\n]*$")
+        box = model_box.search(before, round_heading.end())
+        if box:
+            updated_box = model_row.sub(lambda _: f"> - **Subagent {index or 1}**：{sub_line}", box[0], count=1)
+            before = before[:box.start()] + updated_box + before[box.end():]
+    return before + body + history[end:]
+
+
 def format_handoff_reply_callout(raw_reply: str, *, legacy_atx: bool = False) -> str:
     """Wrap a reply, showing receipt metadata before the demoted body."""
     receipt = parse_receipt_header(raw_reply)
@@ -1269,14 +1323,17 @@ def project_for(workspace: Path, written: list[str], worktree: str = "") -> str:
             if file.is_file() and (file.is_relative_to(project) or (worktree and file.is_relative_to(Path(worktree).resolve()))):
                 relative = file.relative_to(project) if file.is_relative_to(project) else file.relative_to(Path(worktree).resolve())
                 if not any(part.lower() in {".git", ".agentdeck/state", ".agentdeck", "node_modules", "__pycache__"} for part in relative.parts):
-                    return name
+                    return ROUTING.get("aliases", {}).get(name, name)
     return ""
 
 
 def collect_task_entries() -> list[dict[str, Any]]:
+    layouts = [
+        *((folder, "*/*/") for folder in card_codes.PROJECT_FOLDERS),
+        *((folder, "*/") for folder in card_codes.INBOX_FOLDERS),
+    ]
     legacy = [
-        path for labels in DECK_LABELS.values() for name in SUMMARY_NAMES
-        for folder, pattern in ((labels["projects"], "*/*/"), (labels["inbox"], "*/"))
+        path for folder, pattern in layouts for name in SUMMARY_NAMES
         for path in (OTHER_TASKS_ROOT.parent / folder).glob(pattern + name)
     ]
     entries = {}
@@ -1684,13 +1741,42 @@ def format_reply_summary(reply: str, fallback: str = "", *, bulleted: bool = Fal
     return message_markdown(brief_items([summary])) if bulleted else summary
 
 
+_ACTIVE_CHILD_STATUSES = {"queued", "running", "paused"}
+_FAILED_CHILD_STATUSES = {"failed", "blocked", "cancelled", "orphaned"}
+_CHILD_STATUS_TEXT = {
+    "queued": ("Subagent is queued.", "子 Agent 正在排队。"),
+    "running": ("Subagent is running.", "子 Agent 正在执行中。"),
+    "paused": ("Subagent is paused.", "子 Agent 已暂停。"),
+    "failed": ("Subagent failed.", "子 Agent 执行失败。"),
+    "blocked": ("Subagent is blocked.", "子 Agent 执行受阻。"),
+    "cancelled": ("Subagent was cancelled.", "子 Agent 已取消。"),
+    "orphaned": ("Subagent was orphaned.", "子 Agent 已失去执行进程。"),
+    "completed": _RECEIPT_DEFAULTS["DONE"],
+}
+
+
+def format_child_status_summary(reply_txt: str, *, status: str, permission: str = "", error_text: str = "") -> str:
+    if parse_receipt_header(reply_txt) or status not in _CHILD_STATUS_TEXT:
+        return format_reply_summary(reply_txt)
+    english, chinese = _CHILD_STATUS_TEXT[status]
+    summary = english if LABELS is DECK_LABELS["en"] else chinese
+    if status in _FAILED_CHILD_STATUSES:
+        error = error_text.strip() or reply_txt.strip()
+        parts = re.split(r"\bSee [^\r\n]+?\.log\.(?=\s|$)", error, maxsplit=1)
+        summary = reply_excerpt(parts[-1].strip() or parts[0]) or summary
+    elif status == "completed":
+        summary = reply_excerpt(reply_txt) or summary
+    capsule = ReceiptHeader("DONE" if status == "completed" else status.upper(), ((permission.strip() or "exec").upper(),), "")
+    return f"{format_receipt_capsule(capsule)}\n\n{message_markdown(summary)}"
+
+
 def _format_duration_seconds(started_at: str, finished_at: str) -> str:
     try:
-        t0 = dt.datetime.strptime(started_at[:19], "%Y-%m-%d %H:%M:%S")
-        t1 = dt.datetime.strptime(finished_at[:19], "%Y-%m-%d %H:%M:%S")
+        t0 = dt.datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        t1 = dt.datetime.fromisoformat(finished_at.replace("Z", "+00:00"))
         secs = max(0.0, (t1 - t0).total_seconds())
         return f"{secs:.1f}s"
-    except ValueError:
+    except (ValueError, TypeError):
         return ""
 
 
@@ -1716,6 +1802,7 @@ def format_trace_4lines(
     started_at: str = "",
     finished_at: str = "",
     stderr_text: str = "",
+    status_label: str = "",
 ) -> list[str]:
     """Render fixed 4-line Chinese diagnostic trace with resource usage on top."""
     events = parsed.get("traces") or []
@@ -1731,7 +1818,7 @@ def format_trace_4lines(
         verify_desc += f" · 异常：{err_first}"
 
     dur = _format_duration_seconds(started_at, finished_at)
-    exit_part = f"exit {exit_code}" + (f" · {dur}" if dur else "")
+    exit_part = status_label or (f"exit {exit_code}" + (f" · {dur}" if dur else ""))
     wt_part = "已启用 `worktree`" if worktree.strip() else "未启用 `worktree`"
     boundary_desc = f"权限 `{permission or 'read-only'}` · {wt_part} · `{exit_part}`"
 
@@ -2287,9 +2374,10 @@ def cmd_init(args: argparse.Namespace) -> int:
                                           model=init_model, effort=init_effort)
                 atomic_write(card, join_card(style_card_summary(summary), history, "# " + LABELS["progress"]))
                 sync_task_to_agentdeck_db(identity, parse_frontmatter(summary)[0], card, prompt=opening)
-    promote = args.written_file and project and card.parent == OTHER_TASKS_ROOT
+    promote = args.written_file and project and card_codes.is_inbox_card(card, OTHER_TASKS_ROOT.parent)
     extra_relations = bool(getattr(args, "derived_from", None) or getattr(args, "depends_on", None))
-    if matches and (agent or promote or extra_relations):
+    explicit_code = (getattr(args, "code", "") or "").strip()
+    if matches and (agent or promote or extra_relations or explicit_code):
         with file_lock(task_lock_path(card, "records")):
             card = writable_card(card)
             summary, history = split_card(card.read_text(encoding="utf-8"))
@@ -2301,7 +2389,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             if getattr(args, "depends_on", None):
                 if merged_depends := merge_relation_values(card_codes.values(existing_meta, "depends_on"), args.depends_on):
                     changes["depends_on"] = merged_depends
-            if changes or promote:
+            if changes or promote or explicit_code:
                 changes["updated_at"] = now_iso()
                 summary = update_frontmatter(summary, changes)
                 summary = apply_card_fields(summary, args, status=parse_frontmatter(summary)[0].get("status", "open"))
@@ -2310,7 +2398,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                                           args.log or f"续接任务卡并补充目标与验收：{args.title}",
                                           model=getattr(args, "model", "") or "",
                                           effort=getattr(args, "effort", "") or "")
-                card = save_card(card, summary, history, args.written_file)
+                card = save_card(card, summary, history, args.written_file, explicit_code=explicit_code)
     print(card)
     return 0
 
@@ -2342,7 +2430,7 @@ def apply_card_fields(summary: str, args: argparse.Namespace, status: str = "") 
     return summary
 
 
-def save_card(card: Path, summary: str, history: str, written=()) -> Path:
+def save_card(card: Path, summary: str, history: str, written=(), explicit_code: str = "") -> Path:
     data = parse_frontmatter(summary)[0]
     heading = card_heading(card.read_text(encoding="utf-8")) if card.is_file() else INTERACTIONS_HEADING
     if not data.get("task_id"):
@@ -2350,38 +2438,64 @@ def save_card(card: Path, summary: str, history: str, written=()) -> Path:
         identity = uuid.uuid5(uuid.NAMESPACE_URL, "agentdeck:" + rel).hex
         summary = update_frontmatter(summary, {"task_id": identity, "source": "python", "initial_card": rel})
         data["task_id"] = identity
-    project = project_for(Path(data.get("workspace") or HUB_ROOT), list(written), data.get("worktree", ""))
-    if project and card.parent == OTHER_TASKS_ROOT:
+    clean_explicit = (explicit_code or "").strip()
+    promoted_project = project_for(Path(data.get("workspace") or HUB_ROOT), list(written), data.get("worktree", ""))
+    raw_project = str(data.get("project") or "").strip()
+    existing_project = "" if raw_project.casefold() in {"", "null", "none", "undefined", "~"} else raw_project
+    known_project = existing_project or card_codes.project_of(OTHER_TASKS_ROOT.parent, card)
+    in_inbox = card_codes.is_inbox_card(card, OTHER_TASKS_ROOT.parent)
+    promote = bool(promoted_project and in_inbox)
+    if promote or clean_explicit:
+        target_project = promoted_project if promote else (known_project or promoted_project)
         with file_lock(task_lock_path(HUB_ROOT, "init")), card_codes.registry(OTHER_TASKS_ROOT.parent) as db:
             card_codes.sync_disk(db, OTHER_TASKS_ROOT.parent)
-            assigned = card_codes.reserve(db, data["task_id"], project,
-                                          numbering=card_codes.load_numbering(OTHER_TASKS_ROOT.parent))
+            assigned = card_codes.reserve(
+                db, data["task_id"], target_project, explicit_code=clean_explicit,
+                numbering=card_codes.load_numbering(OTHER_TASKS_ROOT.parent),
+            )
             title = card.name.partition("_")[2] or card.name
-            target = PROJECTS_ROOT / sanitize_folder_name(project) / f"{assigned['code']}_{title}"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
+            target_dir = (PROJECTS_ROOT / sanitize_folder_name(target_project)
+                          if (promote or (target_project and in_inbox))
+                          else card.parent)
+            target = target_dir / f"{assigned['code']}_{title}"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            if target != card and target.exists():
                 raise ValueError(f"目标任务卡名称冲突：{target}")
             prior = card_codes.metadata(summary)
-            changes = {"project": project, "code": assigned["code"],
-                       "legacy_paths": list(dict.fromkeys([*card_codes.values(prior, "legacy_paths"),
-                                                          card.relative_to(OTHER_TASKS_ROOT.parent).as_posix()]))}
+            merged_aliases = list(dict.fromkeys(
+                a for a in (*card_codes.values(prior, "aliases"), *assigned["aliases"])
+                if a and a.casefold() != assigned["code"].casefold()
+            ))
+            changes: dict[str, Any] = {"code": assigned["code"]}
+            if target_project:
+                changes["project"] = target_project
+            if target != card:
+                changes["legacy_paths"] = list(dict.fromkeys([
+                    *card_codes.values(prior, "legacy_paths"),
+                    card.relative_to(OTHER_TASKS_ROOT.parent).as_posix(),
+                ]))
             if not data.get("raw_key"):
                 changes["raw_key"] = raw_key(card).as_posix()
-            if assigned["aliases"]:
-                changes["aliases"] = assigned["aliases"]
+            if merged_aliases:
+                changes["aliases"] = merged_aliases
             if assigned["parent"]:
                 changes["parent"] = assigned["parent"]
-            card.rename(target)
-            try:
-                atomic_write(target, join_card(style_card_summary(update_frontmatter(summary, changes)), history, heading))
-                sync_task_to_agentdeck_db(data["task_id"], parse_frontmatter(update_frontmatter(summary, changes))[0], target)
-            except OSError:
-                target.rename(card)
-                raise
-            return target
+            updated_summary = update_frontmatter(summary, changes)
+            rendered = join_card(style_card_summary(updated_summary), history, heading)
+            if target != card:
+                card.rename(target)
+                try:
+                    atomic_write(target, rendered)
+                    sync_task_to_agentdeck_db(data["task_id"], parse_frontmatter(updated_summary)[0], target)
+                except OSError:
+                    target.rename(card)
+                    raise
+                return target
+            atomic_write(card, rendered)
+            sync_task_to_agentdeck_db(data["task_id"], parse_frontmatter(updated_summary)[0], card)
+            return card
     atomic_write(card, join_card(style_card_summary(summary), history, heading))
     sync_task_to_agentdeck_db(data.get("task_id", ""), data, card)
-    return card
     return card
 
 
@@ -3157,72 +3271,75 @@ def load_child_task_record(
 
 
 def cmd_subagent(args: argparse.Namespace) -> int:
-    """Attach a sub-agent block (Prompt/Reply/Trace) under the newest H2 entry."""
+    """Attach a subagent to the newest round or refresh its existing backfill."""
     child_id = str(getattr(args, "child_task_id", "") or "").strip()
     if not child_id and not (args.agent or "").strip():
         raise SystemExit("必须提供 --agent 或 --child-task-id")
     task_dir = writable_card(Path(args.task_dir))
-    summary_path = resolve_card(task_dir)
     prompt_text = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
     reply_text = Path(args.reply_file).read_text(encoding="utf-8") if args.reply_file else (args.reply or "")
     trace_text = Path(args.trace_file).read_text(encoding="utf-8") if args.trace_file else (args.trace or "")
     sub_model = args.model or ""
     sub_effort = args.effort or ""
-    blocks: list[str] = []
-    if child_id:
-        child = load_child_task_record(child_id, HUB_ROOT)
-        if child is None:
-            raise SystemExit(f"找不到子派单记录：{child_id}")
-        sub_meta, child_reply, auto_blocks = _render_nocard_child_blocks(child, HUB_ROOT)
-        sub_label = agent_label(args.agent, args.model) if (args.agent or "").strip() else sub_meta["agent"]
-        if not sub_model:
-            sub_model = sub_meta.get("model", "")
-        if not sub_effort:
-            sub_effort = sub_meta.get("effort", "")
-        if not prompt_text.strip() and not reply_text.strip() and not trace_text.strip():
-            blocks = auto_blocks
-            reply_text = child_reply
+    with file_lock(task_lock_path(task_dir, "records"), wait_seconds=30):
+        summary_path = resolve_card(task_dir)
+        summary, history = split_card(summary_path.read_text(encoding="utf-8"))
+        sub_label = agent_label(args.agent, args.model)
+        status_suffix = ""
+        blocks: list[str] = []
+        auto_blocks: list[str] = []
+        has_overrides = any(text.strip() for text in (prompt_text, reply_text, trace_text))
+        if child_id:
+            child = load_child_task_record(child_id, HUB_ROOT)
+            if child is None:
+                raise SystemExit(f"找不到子派单记录：{child_id}")
+            sub_meta, child_reply, auto_blocks = _render_nocard_child_blocks(child, HUB_ROOT)
+            if not (args.agent or "").strip():
+                sub_label = sub_meta["agent"]
+            sub_model = sub_model or sub_meta["model"]
+            sub_effort = sub_effort or sub_meta["effort"]
+            status_suffix = sub_meta["status_suffix"]
+            prompt_text = prompt_text if prompt_text.strip() else str(child.get("prompt") or "")
+            reply_text = reply_text if reply_text.strip() else child_reply
+            sub_summary = format_child_status_summary(
+                reply_text, status=str(child.get("status") or ""),
+                permission=str(child.get("permission") or ""), error_text=str(child.get("error") or ""),
+            )
+            blocks.append(auto_blocks[0])
         else:
-            if not prompt_text.strip():
-                prompt_text = str(child.get("prompt") or "")
-            if not reply_text.strip():
-                reply_text = child_reply
-            blocks.append(f"<!-- ad:sub:{child['id']} -->")
+            sub_summary = format_reply_summary(reply_text)
+
+        if child_id and not has_overrides:
+            blocks = auto_blocks
+        else:
             if prompt_text.strip():
                 blocks.append(to_callout("ad-dispatch", "Prompt", format_dispatch_prompt(prompt_text), True).rstrip())
             if reply_text.strip():
                 blocks.append(format_handoff_reply_callout(reply_text, legacy_atx=True))
             if trace_text.strip():
                 blocks.append(to_callout("ad-trace", "过程细节", message_markdown(trace_text, 6), True).rstrip())
-            else:
+            elif child_id:
                 blocks.append(auto_blocks[-1])
-    else:
-        sub_label = agent_label(args.agent, args.model)
-        if prompt_text.strip():
-            blocks.append(to_callout("ad-dispatch", "Prompt", format_dispatch_prompt(prompt_text), True).rstrip())
-        if reply_text.strip():
-            blocks.append(format_handoff_reply_callout(reply_text, legacy_atx=True))
-        if trace_text.strip():
-            blocks.append(to_callout("ad-trace", "过程细节", message_markdown(trace_text, 6), True).rstrip())
-    sub_summary = format_reply_summary(reply_text)
-    stamp = now_iso()
-    with file_lock(task_lock_path(task_dir, "records"), wait_seconds=30):
-        summary_path = resolve_card(task_dir)
-        summary, history = split_card(summary_path.read_text(encoding="utf-8"))
-        if child_id and re.search(rf"<!--\s*ad:sub:{re.escape(child_id)}\s*-->", history):
-            print(f"子 Agent 记录 {child_id} 已存在于 {summary_path}，跳过重复回填")
-            return 0
-        history = attach_subagent_structured(
-            history,
-            sub_agent=sub_label,
-            sub_model=sub_model,
-            sub_effort=sub_effort,
-            sub_summary=sub_summary,
-            callouts=blocks,
-            force_h3=bool(child_id),
-            show_inline_summary=parse_receipt_header(reply_text) is not None,
-        )
-        save_card(summary_path, update_frontmatter(summary, {"updated_at": stamp}), history)
+
+        updated = None
+        if child_id:
+            sub_line = format_model_token_line(sub_label, sub_model, sub_effort, status_suffix)
+            body = "\n\n".join(part.strip() for part in (sub_summary, *blocks) if part.strip())
+            updated = update_subagent_by_id(history, child_id, sub_line, body)
+        if updated is None:
+            updated = attach_subagent_structured(
+                history,
+                sub_agent=sub_label,
+                sub_model=sub_model,
+                sub_effort=sub_effort,
+                status_suffix=status_suffix,
+                sub_summary=sub_summary,
+                callouts=blocks,
+                force_h3=bool(child_id),
+                show_inline_summary=sub_summary.startswith('<div class="ad-receipt" '),
+            )
+        if updated != history:
+            save_card(summary_path, update_frontmatter(summary, {"updated_at": now_iso()}), updated)
     print(f"已挂载子 Agent 记录至 {summary_path}#{INTERACTIONS_HEADING}")
     return 0
 
@@ -3621,7 +3738,7 @@ def _render_nocard_child_blocks(
     finished = str(last_run.get("finished_at") or "")
     dur = _format_duration_seconds(started, finished)
     st = str(child.get("status") or "")
-    mark = "✓" if st == "completed" else ("…" if st in {"running", "queued"} else "×")
+    mark = "✓" if st == "completed" else ("…" if st in _ACTIVE_CHILD_STATUSES else "×")
     chain_display = " → ".join(agent_label(a) for a in chain) if chain else ""
     status_parts = []
     if transferred and chain_display:
@@ -3659,10 +3776,10 @@ def _render_nocard_child_blocks(
 
     log_raw = str(child.get("log_path") or "").strip()
     raw_uri = (hub_root / log_raw).resolve().as_uri() if log_raw else (hub_root / ".agentdeck" / "raw" / "by-id" / str(child["id"]) / "dispatch.log").resolve().as_uri()
-    exit_code = 0 if st == "completed" else 1
+    active_status = st if st in _ACTIVE_CHILD_STATUSES else ""
     trace_lines = format_trace_4lines(
         parsed=usage_parsed,
-        exit_code=exit_code,
+        exit_code=0 if st == "completed" or active_status else 1,
         raw_uri=raw_uri,
         effective_sid=str(child.get("session_id") or ""),
         run_id=str(child["id"]),
@@ -3671,6 +3788,7 @@ def _render_nocard_child_blocks(
         started_at=started,
         finished_at=finished,
         stderr_text=str(child.get("error") or ""),
+        status_label=active_status,
     )
     if transferred and chain:
         reason = str(child.get("handoff_reason") or "").strip()
@@ -3772,8 +3890,12 @@ def cmd_handoff(args: argparse.Namespace) -> int:
                 for idx, child in enumerate(auto_children, start=1):
                     sub_meta, child_reply, sub_blocks = _render_nocard_child_blocks(child, HUB_ROOT)
                     sub_metas.append(sub_meta)
-                    if parse_receipt_header(child_reply):
-                        sub_blocks.insert(0, format_reply_summary(child_reply))
+                    sub_summary = format_child_status_summary(
+                        child_reply, status=str(child.get("status") or ""),
+                        permission=str(child.get("permission") or ""), error_text=str(child.get("error") or ""),
+                    )
+                    if sub_summary.startswith('<div class="ad-receipt" '):
+                        sub_blocks.insert(0, sub_summary)
                     if len(auto_children) >= 2 or is_web_agent(owner):
                         child_sections.append(f"### Subagent {idx}\n\n" + "\n\n".join(sub_blocks))
                     else:
@@ -3804,7 +3926,8 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         )
         if accepted_handoff or status in ("closed", "cancelled"):
             changes["handoff_pending"] = None
-        summary_path = save_card(summary_path, update_frontmatter(summary, changes), history, args.written_file)
+        summary_path = save_card(summary_path, update_frontmatter(summary, changes), history, args.written_file,
+                                 explicit_code=getattr(args, "code", "") or "")
         saved_meta, _ = parse_frontmatter(summary_path.read_text(encoding="utf-8"))
         effective_owner = (
             args.agent
@@ -3826,7 +3949,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
                 root=HUB_ROOT,
             )
         if accepted_handoff:
-            mark_agentdeck_web_handoff_delivered(meta.get("task_id", ""), meta.get("code", ""), root=HUB_ROOT)
+            mark_agentdeck_web_handoff_delivered(meta.get("task_id", ""), saved_meta.get("code") or meta.get("code", ""), root=HUB_ROOT)
     print(f"Updated handoff summary: {summary_path} (status={status})")
     return 0
 
@@ -3964,6 +4087,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_handoff = sub.add_parser("handoff", help="Update 断点摘要.md")
     p_handoff.add_argument("--task-dir", required=True)
+    p_handoff.add_argument("--code", default="", help="将当前随机 hash 短号升级为正式编号（如 8.3 或 ad-demo.8.3）")
     p_handoff.add_argument("--agent", type=normalize_card_agent, choices=CARD_AGENTS, help="任务卡所属端")
     p_handoff.add_argument("--status", default=None,
                            choices=CARD_STATUSES)

@@ -1,5 +1,6 @@
-import { deckLabels, type DeckLang } from "./i18n.js";
-import { PROJECTS_END, PROJECTS_START, STATS_END, STATS_START, refreshWorkbench } from "./workbench.js";
+import { deckLabels, resolveInboxFolder, type DeckLang } from "./i18n.js";
+import { ensureGraphConfig } from "./graph.js";
+import { refreshWorkbench, renderWorkbenchNote } from "./workbench.js";
 import { spawnSync } from "node:child_process";
 import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -240,13 +241,10 @@ function scaffoldVault(stateDir: string, vault: string, lang: DeckLang): void {
     }
   }
   if (config?.lang !== lang) writeFileSync(configPath, JSON.stringify({ ...config, lang }, null, 2) + "\n");
-  for (const folder of [labels.projects, labels.inbox]) mkdirSync(join(vault, folder), { recursive: true });
+  for (const folder of [labels.projects, resolveInboxFolder(vault, lang)]) mkdirSync(join(vault, folder), { recursive: true });
   mkdirSync(join(vault, ".obsidian"), { recursive: true });
-  writeMissing(join(vault, labels.dashboard), [
-    "# " + labels.workbench.title, "", STATS_START, STATS_END, "",
-    "## " + labels.workbench.projectHeading, "", PROJECTS_START, PROJECTS_END, "",
-  ].join("\n"));
-  writeMissing(join(vault, labels.base), [
+  writeMissing(join(vault, labels.dashboard), renderWorkbenchNote(labels));
+  const starterBase = [
     "filters:", "  and:", '    - file.ext == "md"', '    - file.hasProperty("task_id")',
     "properties:", ...Object.entries({ "file.name": labels.bases.name, status: labels.bases.status,
       project: labels.bases.project, updated_at: labels.bases.updated }).flatMap(([key, value]) => [
@@ -254,7 +252,18 @@ function scaffoldVault(stateDir: string, vault: string, lang: DeckLang): void {
     ]),
     "views:", "  - type: table", "    name: " + JSON.stringify(labels.workbench.ledger),
     "    order: [file.name, status, project, updated_at]", "",
-  ].join("\n"));
+  ].join("\n");
+  const baseWithProjects = starterBase + [
+    "  - type: table", "    name: " + JSON.stringify(labels.workbench.byProject),
+    "    groupBy:", "      property: project", "      direction: ASC",
+    "    order: [file.name, status, project, updated_at]", "",
+  ].join("\n");
+  const basePath = join(vault, labels.base);
+  if (!existsSync(basePath)) {
+    writeMissing(basePath, baseWithProjects);
+  } else if (readFileSync(basePath, "utf8") === starterBase) {
+    writeFileSync(basePath, baseWithProjects);
+  }
   const sourceState = fileURLToPath(new URL("./scaffold/", import.meta.url));
   if (existsSync(sourceState)) {
     for (const name of readdirSync(sourceState).filter(name => name.includes(".example."))) {
@@ -263,6 +272,7 @@ function scaffoldVault(stateDir: string, vault: string, lang: DeckLang): void {
   }
   const snippet = ".obsidian/snippets/agentdeck-visual.css";
   copyMissing(join(sourceState, "agentdeck-visual.css"), join(vault, snippet));
+  ensureGraphConfig(vault, { stateDir });
 }
 
 /** `agentdeck init`: shared context, approved checks, and every detected agent. */

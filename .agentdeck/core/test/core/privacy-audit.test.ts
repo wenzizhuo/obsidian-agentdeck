@@ -120,9 +120,12 @@ test("audits local YAML, bilingual cards, Obsidian workspace state, and evaluati
   const root = mkdtempSync(join(tmpdir(), "ad-priv-"));
   const localPaths = [
     "agents.local.yaml", ".agentdeck/state/agents.local.yml", "Projects/Example/card.md",
-    "Inbox/card.md", "项目/Test/card.md", "其他任务/card.md", ".obsidian/workspace.json", ".agenthub/eval/result.json",
+    "Inbox/card.md", "项目/Test/card.md", "其他任务/card.md", "Other Tasks/card.md",
+    ".obsidian/workspace.json", ".obsidian/workspace-mobile.json", ".obsidian/plugins/deck-office/data.json",
+    "docs/demo-vault/fr/.obsidian/workspace.json", ".agenthub/eval/result.json",
   ];
   const included = [
+    "docs/demo-vault/en/.obsidian/workspace.json", "docs/demo-vault/zh/.obsidian/workspace.json",
     ".agentdeck/SKILL.md", ".agentdeck/SUBAGENT-DISPATCH.md",
     ".agentdeck/core/AGENTS.md", ".agentdeck/core/CLAUDE.md",
     ".agentdeck/core/scripts/remote-mcp.local.example.json",

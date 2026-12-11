@@ -50,7 +50,10 @@ for (const lang of ["en", "zh"] as const) {
     const map = readFileSync(join(root, ".agentdeck", "state", "context", "MAP.md"), "utf8");
     assert.doesNotMatch(map, /MAP -->|AgentDeck source/);
     const dashboard = join(root, labels.dashboard);
-    assert.ok(readFileSync(dashboard, "utf8").includes(labels.workbench.empty));
+    const initialDashboard = readFileSync(dashboard, "utf8");
+    assert.ok(initialDashboard.includes("ad-workbench"));
+    assert.ok(initialDashboard.includes(labels.workbench.dashboardFallback));
+    assert.ok(initialDashboard.includes(labels.base + "#" + labels.workbench.ledger));
     const body = [
       "---", "task_id: t-en", "code: ad-bc12", "status: running", "---",
       "# Task Overview", "", "# Progress and Execution History", "<!-- ad:interactions -->",
@@ -81,7 +84,10 @@ for (const lang of ["en", "zh"] as const) {
     assert.ok(generatedCard.includes("> [!ad-next] " + labels.next));
     assert.equal(scanWorkbenchCards(root).length, 3);
     refreshWorkbench(root, root);
-    assert.match(readFileSync(dashboard, "utf8"), /Example-en[\s\S]*Example-zh|Example-zh[\s\S]*Example-en/);
+    assert.equal(readFileSync(dashboard, "utf8"), initialDashboard);
+    for (const [language, layout] of Object.entries(deckLabels)) {
+      assert.ok(existsSync(join(root, layout.projects, "Example-" + language, "Example-" + language + ".md")));
+    }
     assert.equal(splitCardSummarySections(body).rounds.length, 1);
     assert.equal(splitCardSummarySections(body).details.length, 1);
     writeFileSync(dashboard, "Custom dashboard");
@@ -90,6 +96,31 @@ for (const lang of ["en", "zh"] as const) {
   });
 }
 
+
+test("existing Chinese vault keeps Other Tasks for setup and Deck Core note writes", t => {
+  const root = mkdtempSync(join(tmpdir(), "deck-existing-inbox-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const inbox = join(root, "Other Tasks");
+  mkdirSync(inbox);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("AGENTDECK_")));
+  const init = spawnSync(process.execPath, [cli, "init", "--no-global", "--lang", "zh"], {
+    cwd: root, env, encoding: "utf8", windowsHide: true,
+  });
+  assert.equal(init.status, 0, init.stderr);
+  assert.equal(existsSync(join(root, "其他任务")), false);
+  const db = openDatabase(root);
+  try {
+    db.prepare(`INSERT INTO tasks (id, prompt, agent, status, source_root, task_file, log_path, created_at, updated_at)
+      VALUES ('inbox-route', 'Inbox fixture', 'codex', 'running', ?, 'task.md', 'run.log', ?, ?)`
+    ).run(root, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
+  } finally {
+    db.close();
+  }
+  const note = syncObsidianTaskNote("inbox-route", root, root)!;
+  assert.ok(note.startsWith(inbox));
+  assert.match(readFileSync(note, "utf8"), /<b>项目<\/b> Other Tasks/);
+  assert.equal(scanWorkbenchCards(root).length, 1);
+});
 
 test("the dashboard watcher picks up a second card layout created after startup", async t => {
   const root = mkdtempSync(join(tmpdir(), "deck-watch-"));

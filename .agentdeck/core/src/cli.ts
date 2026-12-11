@@ -10,6 +10,8 @@ import {
   formatTelemetryBackfillReport,
   formatTelemetryTable,
 } from "./core/telemetry.js";
+import { ensureGraphConfig } from "./core/graph.js";
+import { initProject } from "./core/project-init.js";
 import { refreshWorkbench } from "./core/workbench.js";
 import { formatPrivacyAuditReport, runPrivacyAudit } from "./core/privacy-audit.js";
 import { runCommandCli } from "./cli/command-cli.js";
@@ -63,7 +65,9 @@ function usage(): string {
     "  agentdeck audit-privacy [--root <dir>] [--scope auto|git|release] [--config <file>] [--state-dir <dir>] [--json]",
     "  agentdeck rollback <ref> [--round <N>] [--dry-run | --apply] [--prune-new] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
     "  agentdeck telemetry [--backfill] [--days 30] [--project <name>] [--agent <name>] [--min-samples <n>] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
-    "  agentdeck workbench refresh [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
+    "  agentdeck workbench refresh [--sync-graph] [--force-graph] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
+    "  agentdeck project init <name> [--code <code>] [--workspace <dir>] [--alias <alias> ...] [--goal <text>] [--notes <text>] [--lang <en|zh>] [--routing-file <file>] [--sync-graph] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
+    "  agentdeck graph sync [--force] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
     '  agentdeck later ["prompt"] (--in 2h | --at 16:30 | --when-reset) [--background] [--session <id>]',
     "  agentdeck later list | cancel <id>",
     "  agentdeck uninstall [--global]",
@@ -627,7 +631,9 @@ async function run(): Promise<void> {
     const obsidianFlag = consumeFlag(extra, "--obsidian-dir");
     const stateDirFlag = consumeFlag(extra, "--state-dir");
     const asJson = extra.includes("--json");
-    const unknown = extra.filter((flag) => flag !== "--json");
+    const syncGraph = extra.includes("--sync-graph") || extra.includes("--force-graph");
+    const forceGraph = extra.includes("--force-graph");
+    const unknown = extra.filter((flag) => flag !== "--json" && flag !== "--sync-graph" && flag !== "--force-graph");
     if (unknown.length > 0) {
       console.log(usage());
       process.exitCode = 1;
@@ -635,9 +641,104 @@ async function run(): Promise<void> {
     }
     const resolvedProjectRoot = projectRootFlag ? resolve(projectRootFlag) : process.cwd();
     const resolvedObsidian = obsidianFlag ? resolve(obsidianFlag) : (taskVault(resolvedProjectRoot) ?? resolvedProjectRoot);
-    const result = refreshWorkbench(resolvedProjectRoot, resolvedObsidian, stateDirFlag ? resolve(stateDirFlag) : undefined);
-    if (asJson) console.log(JSON.stringify(result, null, 2));
-    else console.log(`Workbench refresh: updated=${String(result.updated)}`);
+    const resolvedStateDir = stateDirFlag ? resolve(stateDirFlag) : undefined;
+    const result = refreshWorkbench(resolvedProjectRoot, resolvedObsidian, resolvedStateDir);
+    const graphResult = syncGraph ? ensureGraphConfig(resolvedObsidian, { force: forceGraph, stateDir: resolvedStateDir }) : undefined;
+    if (asJson) {
+      console.log(JSON.stringify(graphResult ? { ...result, graph: graphResult } : result, null, 2));
+    } else {
+      const suffix = graphResult ? ` graph=${graphResult.reason}(updated=${String(graphResult.updated)})` : "";
+      console.log(`Workbench refresh: updated=${String(result.updated)} hubsUpdated=${String(result.hubsUpdated ?? 0)}${suffix}`);
+    }
+    return;
+  }
+
+  if (command === "project") {
+    const sub = extra.shift();
+    if (sub !== "init") {
+      console.log(usage());
+      process.exitCode = 1;
+      return;
+    }
+    const codeFlag = consumeFlag(extra, "--code");
+    const workspaceFlag = consumeFlag(extra, "--workspace");
+    const aliasFlags = consumeAllFlags(extra, "--alias");
+    const goalFlag = consumeFlag(extra, "--goal");
+    const notesFlag = consumeFlag(extra, "--notes");
+    const langFlag = consumeFlag(extra, "--lang");
+    if (langFlag !== undefined && !isDeckLang(langFlag)) throw new Error("--lang must be en or zh.");
+    const routingFileFlag = consumeFlag(extra, "--routing-file");
+    const projectRootFlag = consumeFlag(extra, "--project-root");
+    const obsidianFlag = consumeFlag(extra, "--obsidian-dir");
+    const stateDirFlag = consumeFlag(extra, "--state-dir");
+    const syncGraph = extra.includes("--sync-graph");
+    const asJson = extra.includes("--json");
+    const positional = extra.filter((arg) => !arg.startsWith("--"));
+    const unknown = extra.filter((arg) => arg.startsWith("--") && arg !== "--sync-graph" && arg !== "--json");
+    if (positional.length !== 1 || unknown.length > 0) {
+      console.log(usage());
+      process.exitCode = 1;
+      return;
+    }
+    const resolvedProjectRoot = projectRootFlag ? resolve(projectRootFlag) : resolve(process.env.AGENTDECK_HUB_ROOT ?? process.cwd());
+    const resolvedObsidian = obsidianFlag ? resolve(obsidianFlag) : undefined;
+    const resolvedStateDir = stateDirFlag ? resolve(stateDirFlag) : undefined;
+    const result = initProject({
+      name: positional[0]!,
+      code: codeFlag,
+      workspace: workspaceFlag,
+      aliases: aliasFlags,
+      goal: goalFlag,
+      notes: notesFlag,
+      lang: langFlag,
+      routingFile: routingFileFlag,
+      projectRoot: resolvedProjectRoot,
+      obsidianDir: resolvedObsidian,
+      stateDir: resolvedStateDir,
+      syncGraph,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      const action = result.hubCreated ? "created" : result.hubUpdated ? "updated" : "unchanged";
+      const codeInfo = result.code ? ` code=${result.code}` : "";
+      const routingInfo = result.routingUpdated ? ` routing=updated` : "";
+      console.log(`Project init (${action}): ${result.relativeHubPath}${codeInfo}${routingInfo}`);
+    }
+    return;
+  }
+
+  if (command === "graph") {
+    const sub = extra.shift();
+    if (sub !== "sync") {
+      console.log(usage());
+      process.exitCode = 1;
+      return;
+    }
+    const projectRootFlag = consumeFlag(extra, "--project-root");
+    const obsidianFlag = consumeFlag(extra, "--obsidian-dir");
+    const stateDirFlag = consumeFlag(extra, "--state-dir");
+    const force = extra.includes("--force");
+    const asJson = extra.includes("--json");
+    const unknown = extra.filter((flag) => flag !== "--force" && flag !== "--json");
+    if (unknown.length > 0) {
+      console.log(usage());
+      process.exitCode = 1;
+      return;
+    }
+    const resolvedProjectRoot = projectRootFlag ? resolve(projectRootFlag) : process.cwd();
+    const resolvedObsidian = obsidianFlag ? resolve(obsidianFlag) : (taskVault(resolvedProjectRoot) ?? resolvedProjectRoot);
+    const resolvedStateDir = stateDirFlag ? resolve(stateDirFlag) : undefined;
+    const graphResult = ensureGraphConfig(resolvedObsidian, { force, stateDir: resolvedStateDir });
+    const workbenchResult = refreshWorkbench(resolvedProjectRoot, resolvedObsidian, resolvedStateDir);
+    const payload = { graph: graphResult, workbench: workbenchResult };
+    if (asJson) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(
+        `Graph sync: config=${graphResult.reason}(updated=${String(graphResult.updated)}) hubsUpdated=${String(workbenchResult.hubsUpdated ?? 0)} workbenchUpdated=${String(workbenchResult.updated)}`,
+      );
+    }
     return;
   }
 

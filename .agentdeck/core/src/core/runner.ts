@@ -273,8 +273,10 @@ export async function runAgent(options: RunAgentOptions): Promise<AgentRunResult
           for (const line of stdout.split(/\r?\n/)) {
             try {
               const event = JSON.parse(line);
-              if (event?.type !== "turn.failed" && event?.type !== "error") continue;
-              const message = event.error?.message ?? event.message;
+              const claudeError = event?.type === "result" && event?.is_error === true;
+              if (!claudeError && event?.type !== "turn.failed" && event?.type !== "error") continue;
+              const message = claudeError && typeof event.result === "string" && event.result.trim()
+                ? event.result : event.error?.message ?? event.message;
               if (typeof message === "string" && message.trim()) structuredErrors.push(message.trim());
             } catch {
               // Some adapters emit plain text alongside JSONL.

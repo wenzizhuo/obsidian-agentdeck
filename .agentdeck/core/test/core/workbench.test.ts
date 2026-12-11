@@ -127,3 +127,47 @@ test("startWorkbenchWatcher suppresses self-writes and debounces card changes", 
     cleanup();
   }
 });
+
+test("refreshWorkbench adds the ordered fallback to earlier plugin dashboards while preserving user content", () => {
+  const { root, cleanup } = makeWorkbenchFixture();
+  try {
+    const workbenchPath = join(root, "工作台.md");
+    const ledger = "任务索引.base#全部台账";
+    const oldFallback = '<p class="ad-workbench-fallback"><a class="internal-link" data-href="' +
+      ledger + '" href="' + ledger + '">全部台账</a> · 打开任务台账可查看当前任务和近期动态。</p>';
+    writeFileSync(workbenchPath, ["\`\`\`ad-workbench", "\`\`\`", "", oldFallback, "", "User note", ""].join("\n"), "utf8");
+    assert.equal(refreshWorkbench(root, root).updated, true);
+    const dashboard = readFileSync(workbenchPath, "utf8");
+    assert.match(dashboard, /项目阵地 → 当前任务 → 近期动态/);
+    assert.match(dashboard, /User note/);
+    assert.equal(refreshWorkbench(root, root).updated, false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("refreshWorkbench migrates the stock dashboard into a single plugin block and preserves fallback navigation", () => {
+  const { root, cleanup } = makeWorkbenchFixture();
+  try {
+    const workbenchPath = join(root, "工作台.md");
+    writeFileSync(workbenchPath, [
+      "---", "cssclasses: [ad-home]", "---", "",
+      "<!-- ad:dashboard-stats -->",
+      '<a class="external-link ad-nav-pill" href="file:///vault/MAP.md">中心 MAP</a>',
+      "<!-- /ad:dashboard-stats -->", "",
+      "## 当前任务", "", "![[任务索引.base#当前任务]]", "",
+      "## 项目阵地", "", "<!-- ad:projects -->", "<!-- /ad:projects -->", "",
+      "## 近期动态", "", "![[任务索引.base#近期动态]]", "",
+    ].join("\r\n"), "utf8");
+    assert.equal(refreshWorkbench(root, root).updated, true);
+    const dashboard = readFileSync(workbenchPath, "utf8");
+    assert.match(dashboard, /```ad-workbench\n```/);
+    assert.match(dashboard, /class="ad-workbench-fallback".*任务索引.base#全部台账/);
+    assert.match(dashboard, /项目阵地 → 当前任务 → 近期动态/);
+    assert.match(dashboard, /href="file:\/\/\/vault\/MAP.md"/);
+    assert.doesNotMatch(dashboard, /!\[\[|ad-bento|ad:projects/);
+    assert.equal(refreshWorkbench(root, root).updated, false);
+  } finally {
+    cleanup();
+  }
+});

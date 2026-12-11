@@ -19,6 +19,7 @@ import { scopeDirectories } from "./core/scope.js";
 
 import { buildCodexMcpOverride, getAgentAdapter, loadAgentRegistry } from "./adapters/adapter.js";
 import { getAgentDeckPaths } from "./core/database.js";
+import { cardFolders } from "./core/i18n.js";
 import { checkQuota } from "./core/quota.js";
 import { resolveEffectiveModel } from "./core/tiers.js";
 import { runAgent } from "./core/runner.js";
@@ -607,7 +608,7 @@ export async function backfillParentCardIfNeeded(
   const obsidianDir =
     process.env.AGENTDECK_OBSIDIAN_DIR ||
     taskVault(projectRoot) ||
-    (existsSync(join(projectRoot, "其他任务")) || existsSync(join(projectRoot, "项目")) ? projectRoot : undefined);
+    (cardFolders.some(folder => existsSync(join(projectRoot, folder))) ? projectRoot : undefined);
   if (!obsidianDir) return;
 
   try {

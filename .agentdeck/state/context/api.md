@@ -1,8 +1,9 @@
 ---
 title: CLI & MCP Entry Points
 read-when: Looking up local or Remote MCP tools, CLI entry points, command staging, or approved workspace checks.
-covers-files: [".agentdeck/SKILL.md",".agentdeck/AGENTDECK-WORKFLOW.md",".agentdeck/core/src/cli.ts",".agentdeck/core/src/mcp/server.ts",".agentdeck/core/src/mcp/command-tools.ts",".agentdeck/core/src/mcp/remote-config.ts",".agentdeck/core/src/mcp/remote-security.ts",".agentdeck/core/src/mcp/remote-tools.ts",".agentdeck/core/src/mcp/remote-write-tools.ts",".agentdeck/core/src/core/checks.ts",".agentdeck/core/test/mcp/docs-schema-sync.test.ts"]
-updated-at: 2026-12-02T00:00:00.000Z
+covers-files: [".agentdeck/SKILL.md",".agentdeck/AGENTDECK-WORKFLOW.md",".agentdeck/core/src/cli.ts",".agentdeck/core/src/mcp/server.ts",".agentdeck/core/src/mcp/command-tools.ts",".agentdeck/core/src/mcp/remote-config.ts",".agentdeck/core/src/mcp/remote-security.ts",".agentdeck/core/src/mcp/remote-tools.ts",".agentdeck/core/src/mcp/remote-write-tools.ts",".agentdeck/core/src/core/checks.ts",".agentdeck/core/test/mcp/docs-schema-sync.test.ts",".agentdeck/core/src/core/project-init.ts",".agentdeck/core/src/core/graph.ts"]
+updated-at: 2026-12-11T06:04:08.127Z
+source-hash: 5db5ec3c86c192feb789367535690225764a2fba399534ad7c58acbf30d079d6
 ---
 
 # CLI & MCP Entry Points
@@ -64,3 +65,5 @@ The hub fallback is `.agentdeck/state/checks.json`. Workspace-specific checks li
 | `stage_command` | orchestrate | Stage a command for a card within the allowed workspace. |
 
 The read-only `AgentDeck-Docs` virtual workspace exposes `AGENTS.md`, `CLAUDE.md`, `.agentdeck/AGENTDECK-WORKFLOW.md`, `.agentdeck/SUBAGENT-DISPATCH.md`, and `SKILL.md`. The tracked skill at `.agentdeck/SKILL.md` is the fallback for the virtual skill.
+
+**Project and graph CLI.** Use `deck project init` to register a workspace, create its project hub and reserve project numbering. `deck graph sync` refreshes the native graph preset. `deck workbench refresh` updates project hubs and the workbench fallback while the interactive Workbench reads the local card set.

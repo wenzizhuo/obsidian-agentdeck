@@ -1,1 +1,7 @@
-{"enabledCssSnippets":["agentdeck-visual"]}
+{
+  "enabledCssSnippets": [
+    "agentdeck-visual"
+  ],
+  "theme": "obsidian",
+  "showViewHeader": true
+}

@@ -1,12 +1,12 @@
 'use strict';
 
-const { Plugin, ItemView, Notice, setIcon, TFile, FileSystemAdapter } = require('obsidian');
+const { Plugin, ItemView, Notice, setIcon, TFile, FileSystemAdapter, MarkdownRenderChild, Menu } = require('obsidian');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const fs = require('node:fs');
 const TYPE = 'deck-office';
-const TELEMETRY_LEGACY_TYPE = 'agentdeck-telemetry';
-const TELEMETRY_TREND_TYPE = 'agentdeck-telemetry-trend';
-const TELEMETRY_MODEL_TYPE = 'agentdeck-telemetry-models';
+const AGENTDECK_GRAPH_TYPE = 'agentdeck-graph';
+const LOCAL_GRAPH_TYPE = 'agentdeck-local-graph';
 
 // Bilingual UI strings. `zh` is the source layout and remains the fallback so
 // existing zh vaults and tests are unchanged. Values in braces are formatted by
@@ -14,12 +14,19 @@ const TELEMETRY_MODEL_TYPE = 'agentdeck-telemetry-models';
 const UI = {
   zh: {
     officeTitle: 'Agent 办公室',
-    telemetryTrend: '遥测趋势',
-    telemetryModels: '模型分布',
     openTelemetry: '打开 Agent 遥测',
     openOffice: '打开 Agent 办公室',
-    openTrend: '打开遥测趋势',
-    openModels: '打开模型分布',
+    graphTitle: 'AgentDeck 图谱',
+    localGraph: {
+      title: 'AgentDeck 局部图谱', command: '打开 AgentDeck 局部图谱',
+      showList: '切换到脉络清单', showGraph: '返回望远镜星图',
+      fit: '适应画布', locate: '在全局星图中定位',
+      empty: '打开 Markdown 笔记查看关系', noProjects: '暂无项目',
+      index: '脉络清单', noRelations: '暂无关联笔记',
+      copyHint: '点击复制短号，Shift + 点击复制任务 ID', copied: '已复制', copyFailed: '无法写入剪贴板',
+      statuses: { needs_human: '待人工处理', review: '待复核', needs_input: '等待输入' }
+    },
+    openGraph: '打开 AgentDeck 关系图谱',
     zoomOfficeCommand: '放大/还原办公室',
     restoreLayout: '恢复推荐布局',
     canvasAria: '像素办公室，包含工作区、休息区与会议区',
@@ -108,32 +115,22 @@ const UI = {
     remoteLights: { busy: '远端忙碌', idle: '远端空闲', stale: '远端离线' },
     blocked: '阻塞',
     needsHelp: '需协助',
-    telemetry: {
-      allProjects: '全部项目 (7d)',
-      calls: '调用 {n}',
-      firstPass: '首通 {v}',
-      cache: '缓存 {v}',
-      callsLegend: '▮ 调用量',
-      rateLegend: '● 首通率',
-      empty: '近 7 天暂无模型调用记录。',
-      tooltipDay: '{day} · 调用 {n} 次',
-      tooltipRate: ' · 首通率 {v}%',
-      statRuns: '{n}次 · {v}',
-      tipCalls: '调用',
-      tipCallsValue: '{n} 次',
-      tipFirstPass: '首通率',
-      tipCache: '缓存命中',
-      tipSuccess: '完成率'
-    }
   },
   en: {
     officeTitle: 'Agent Office',
-    telemetryTrend: 'Run telemetry',
-    telemetryModels: 'Model mix',
     openTelemetry: 'Open Agent telemetry',
     openOffice: 'Open Agent Office',
-    openTrend: 'Open run telemetry',
-    openModels: 'Open model mix',
+    graphTitle: 'AgentDeck Graph',
+    localGraph: {
+      title: 'AgentDeck Local Graph', command: 'Open AgentDeck Local Graph',
+      showList: 'Show relationship list', showGraph: 'Return to telescope graph',
+      fit: 'Fit view', locate: 'Locate in AgentDeck Graph',
+      empty: 'Open a Markdown note to view its relationships', noProjects: 'No projects yet',
+      index: 'Relationship list', noRelations: 'No related notes',
+      copyHint: 'Click to copy the code, Shift-click to copy the task ID', copied: 'Copied', copyFailed: 'Could not write to the clipboard',
+      statuses: { needs_human: 'Needs attention', review: 'Awaiting review', needs_input: 'Awaiting input' }
+    },
+    openGraph: 'Open AgentDeck Graph',
     zoomOfficeCommand: 'Zoom / restore office',
     restoreLayout: 'Restore recommended layout',
     canvasAria: 'Pixel office with work, lounge, and meeting areas',
@@ -222,23 +219,6 @@ const UI = {
     remoteLights: { busy: 'Remote busy', idle: 'Remote idle', stale: 'Remote offline' },
     blocked: 'Blocked',
     needsHelp: 'Needs help',
-    telemetry: {
-      allProjects: 'All projects (7d)',
-      calls: 'Calls {n}',
-      firstPass: 'First pass {v}',
-      cache: 'Cache {v}',
-      callsLegend: '▮ Calls',
-      rateLegend: '● First-pass rate',
-      empty: 'No model calls in the last 7 days.',
-      tooltipDay: '{day} · {n} calls',
-      tooltipRate: ' · first-pass {v}%',
-      statRuns: '{n} runs · {v}',
-      tipCalls: 'Calls',
-      tipCallsValue: '{n} runs',
-      tipFirstPass: 'First-pass rate',
-      tipCache: 'Cache hit',
-      tipSuccess: 'Success rate'
-    }
   }
 };
 const ui = lang => UI[lang] || UI.zh;
@@ -429,6 +409,10 @@ class OfficeView extends ItemView {
     this.status = node(toolbar, 'span', 'ad-status', table.reading);
     this.status.setAttribute('role', 'status');
     const actions = node(toolbar, 'span', 'ad-toolbar-actions');
+    const graphBtn = button(actions, 'ad-icon ad-graph-open-btn', '', () => this.plugin.openGraph?.(true));
+    graphBtn.setAttribute('aria-label', table.openGraph);
+    graphBtn.setAttribute('title', table.openGraph);
+    setIcon(graphBtn, 'git-fork');
     const telemetryBtn = button(actions, 'ad-icon ad-telemetry-open-btn', '', () => this.plugin.openTelemetry(true));
     telemetryBtn.setAttribute('aria-label', table.openTelemetry);
     telemetryBtn.setAttribute('title', table.openTelemetry);
@@ -854,316 +838,6 @@ class OfficeView extends ItemView {
     this.containerEl.classList.remove('ad-office-host');
   }
 }
-class TelemetryView extends ItemView {
-  constructor(leaf, plugin, mode = 'trend') {
-    super(leaf);
-    this.plugin = plugin;
-    this.mode = mode;
-    this.days = 7;
-    this.project = 'all';
-    this.latest = null;
-    this.lang = plugin?.lang || 'zh';
-    this.lastRenderSig = '';
-  }
-  getViewType() { return this.mode === 'models' ? TELEMETRY_MODEL_TYPE : TELEMETRY_TREND_TYPE; }
-  getDisplayText() { return this.mode === 'models' ? ui(this.plugin.lang).telemetryModels : ui(this.plugin.lang).telemetryTrend; }
-  getIcon() { return this.mode === 'models' ? 'layers' : 'trending-up'; }
-  getState() {
-    return { project: this.project, days: this.days };
-  }
-  async setState(state, result) {
-    if (state && typeof state === 'object') {
-      if (typeof state.project === 'string' && state.project) this.project = state.project;
-      if (typeof state.days === 'number' && state.days > 0) this.days = state.days;
-    }
-    await super.setState(state, result);
-    if (this.latest) this.render(true);
-  }
-  async onOpen() {
-    this.containerEl.classList.add('ad-telemetry-host');
-    this.contentEl.empty();
-    this.contentEl.addClass('ad-telemetry');
-    this.lastRenderSig = '';
-    this.unsub = this.plugin.subscribe((snap) => {
-      this.latest = snap;
-      this.render(false);
-    });
-  }
-  render(force = false) {
-    const now = Date.now();
-    if (this.latest?.lang === 'en' || this.latest?.lang === 'zh') this.lang = this.latest.lang;
-    const copy = ui(this.lang).telemetry;
-    const runs = this.latest?.telemetry?.runs || [];
-    let okCount = 0, fpSum = 0, inpSum = 0;
-    for (const r of runs) {
-      if (r.ok) okCount += 1;
-      if (typeof r.firstPassScore === 'number') fpSum += r.firstPassScore;
-      else if (r.firstPass === true) fpSum += 1;
-      if (typeof r.inputTokens === 'number') inpSum += r.inputTokens;
-    }
-    const todayKey = new Date(now + 8 * 3600000).toISOString().slice(0, 10);
-    const sig = `${todayKey}|${this.mode}|${this.days}|${this.project}|${runs.length}|${okCount}|${fpSum.toFixed(3)}|${inpSum}`;
-    if (!force && sig === this.lastRenderSig) return;
-    this.lastRenderSig = sig;
-
-    const root = this.contentEl;
-    root.empty();
-    const projects = Array.from(new Set(runs.map((r) => r.project).filter(Boolean))).sort();
-
-    const dayKeys = [];
-    for (let i = this.days - 1; i >= 0; i--) {
-      const d = new Date(now - i * 86400000 + 8 * 3600000);
-      dayKeys.push(d.toISOString().slice(0, 10));
-    }
-    const cutoffDay = dayKeys[0];
-    const selectedProj = projects.includes(this.project) ? this.project : 'all';
-    const filtered = runs.filter((r) => r.day >= cutoffDay && (selectedProj === 'all' || r.project === selectedProj));
-    const byDay = new Map(dayKeys.map((k) => [k, { calls: 0, fpKnown: 0, fpPass: 0 }]));
-    for (const r of filtered) {
-      const slot = byDay.get(r.day);
-      if (!slot) continue;
-      slot.calls += 1;
-      const fpScore = typeof r.firstPassScore === 'number'
-        ? r.firstPassScore
-        : (typeof r.firstPass === 'boolean' ? (r.firstPass ? 1 : 0) : null);
-      if (fpScore !== null) {
-        slot.fpKnown += 1;
-        slot.fpPass += fpScore;
-      }
-    }
-    const series = dayKeys.map((k) => {
-      const s = byDay.get(k);
-      const rate = s.fpKnown > 0 ? Math.round((s.fpPass / s.fpKnown) * 100) : null;
-      return { day: k, label: k.slice(5), calls: s.calls, rate };
-    });
-
-    const totalCalls = filtered.length;
-    const fpScoresAll = filtered
-      .map((r) => (typeof r.firstPassScore === 'number' ? r.firstPassScore : (typeof r.firstPass === 'boolean' ? (r.firstPass ? 1 : 0) : null)))
-      .filter((v) => v !== null);
-    const fpRateAll = fpScoresAll.length
-      ? Math.round((fpScoresAll.reduce((acc, v) => acc + v, 0) / fpScoresAll.length) * 100) + '%'
-      : '—';
-    const inpSumAll = filtered.reduce((acc, r) => acc + (typeof r.inputTokens === 'number' && r.inputTokens > 0 ? r.inputTokens : 0), 0);
-    const cachedSumAll = filtered.reduce((acc, r) => acc + (typeof r.inputTokens === 'number' && r.inputTokens > 0 && typeof r.cachedTokens === 'number' ? r.cachedTokens : 0), 0);
-    const cacheRateAll = inpSumAll > 0 ? Math.round((cachedSumAll / inpSumAll) * 100) + '%' : '—';
-
-    const toolbar = node(root, 'div', 'ad-telemetry-toolbar');
-    const select = node(toolbar, 'select', 'ad-telemetry-select');
-    const allOpt = node(select, 'option', '', copy.allProjects);
-    allOpt.value = 'all';
-    for (const p of projects) {
-      const opt = node(select, 'option', '', p);
-      opt.value = p;
-    }
-    select.value = selectedProj;
-    select.onchange = () => {
-      this.project = select.value;
-      this.app.workspace.requestSaveLayout?.();
-      this.render(true);
-    };
-
-    const kpiRow = node(toolbar, 'div', 'ad-telemetry-kpis');
-    node(kpiRow, 'span', 'ad-telemetry-kpi', format(copy.calls, { n: totalCalls }));
-    node(kpiRow, 'span', 'ad-telemetry-kpi', format(copy.firstPass, { v: fpRateAll }));
-    if (this.mode === 'models') {
-      node(kpiRow, 'span', 'ad-telemetry-kpi', format(copy.cache, { v: cacheRateAll }));
-    }
-
-    const svgNS = 'http://www.w3.org/2000/svg';
-    const addSvg = (parent, tag, attrs, text) => {
-      const el = root.ownerDocument.createElementNS(svgNS, tag);
-      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
-      if (text !== undefined) el.textContent = text;
-      parent.appendChild(el);
-      return el;
-    };
-
-    if (this.mode === 'trend') {
-      const chart1Wrap = node(root, 'div', 'ad-chart-wrap');
-      const W = 300, H = 172, PL = 24, PR = 32, PT = 16, PB = 20;
-      const CW = W - PL - PR, CH = H - PT - PB;
-      const maxCalls = Math.max(1, ...series.map((s) => s.calls));
-      const stepW = CW / Math.max(1, series.length);
-      const barW = Math.max(4, Math.min(18, stepW * 0.56));
-      const xCenter = (idx) => PL + (idx + 0.5) * stepW;
-      const yRate = (v) => PT + CH - (v / 100) * CH;
-
-      const svg = root.ownerDocument.createElementNS(svgNS, 'svg');
-      svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
-      svg.setAttribute('class', 'ad-telemetry-svg');
-
-      for (const frac of [0, 0.5, 1]) {
-        const y = PT + CH * (1 - frac);
-        addSvg(svg, 'line', { x1: PL, y1: y, x2: W - PR, y2: y, class: 'ad-svg-grid' });
-        addSvg(svg, 'text', { x: W - PR + 4, y: y + 3, class: 'ad-svg-axis', 'text-anchor': 'start' }, `${Math.round(frac * 100)}%`);
-      }
-      addSvg(svg, 'text', { x: PL - 4, y: PT + 3, class: 'ad-svg-axis', 'text-anchor': 'end' }, String(maxCalls));
-      addSvg(svg, 'text', { x: PL - 4, y: PT + CH + 3, class: 'ad-svg-axis', 'text-anchor': 'end' }, '0');
-
-      series.forEach((s, i) => {
-        const cx = xCenter(i);
-        if (s.calls > 0) {
-          const bh = Math.max(2, (s.calls / maxCalls) * CH);
-          addSvg(svg, 'rect', {
-            x: (cx - barW / 2).toFixed(1),
-            y: (PT + CH - bh).toFixed(1),
-            width: barW.toFixed(1),
-            height: bh.toFixed(1),
-            rx: 2,
-            class: 'ad-svg-bar-calls',
-          });
-        }
-        if (i === 0 || i === series.length - 1 || i === Math.floor(series.length / 2)) {
-          addSvg(svg, 'text', { x: cx.toFixed(1), y: H - 4, class: 'ad-svg-axis', 'text-anchor': 'middle' }, s.label);
-        }
-      });
-
-      const ratePts = series
-        .map((s, i) => (s.rate === null ? null : `${xCenter(i).toFixed(1)},${yRate(s.rate).toFixed(1)}`))
-        .filter(Boolean);
-      if (ratePts.length >= 2) {
-        addSvg(svg, 'polyline', { points: ratePts.join(' '), fill: 'none', class: 'ad-svg-line-rate' });
-      }
-      series.forEach((s, i) => {
-        if (s.rate !== null) {
-          addSvg(svg, 'circle', {
-            cx: xCenter(i).toFixed(1),
-            cy: yRate(s.rate).toFixed(1),
-            r: 2.6,
-            class: 'ad-svg-dot-rate',
-          });
-        }
-      });
-
-      chart1Wrap.append(svg);
-      const tip1 = node(chart1Wrap, 'div', 'ad-telemetry-tooltip');
-      tip1.style.display = 'none';
-      chart1Wrap.addEventListener('mouseleave', () => { tip1.style.display = 'none'; });
-      series.forEach((s, i) => {
-        const hit = addSvg(svg, 'rect', {
-          x: (PL + i * stepW).toFixed(1),
-          y: PT,
-          width: stepW.toFixed(1),
-          height: CH,
-          fill: 'transparent',
-          class: 'ad-svg-hit',
-        });
-        const text = format(copy.tooltipDay, { day: s.label, n: s.calls }) +
-          (s.rate !== null ? format(copy.tooltipRate, { v: s.rate }) : '');
-        const moveTip = (ev) => {
-          tip1.textContent = text;
-          tip1.style.display = 'block';
-          const rect = chart1Wrap.getBoundingClientRect();
-          const maxLeft = Math.max(4, rect.width - tip1.offsetWidth - 4);
-          const left = Math.min(maxLeft, Math.max(4, ev.clientX - rect.left - tip1.offsetWidth / 2));
-          tip1.style.left = `${left}px`;
-          tip1.style.top = '4px';
-        };
-        hit.addEventListener('mouseenter', moveTip);
-        hit.addEventListener('mousemove', moveTip);
-      });
-
-      const legend = node(root, 'div', 'ad-telemetry-legend');
-      node(legend, 'span', 'ad-leg-calls', copy.callsLegend);
-      node(legend, 'span', 'ad-leg-rate', copy.rateLegend);
-    } else {
-      const buckets = new Map();
-      for (const r of filtered) {
-        const key = `${r.agent}|${r.model}`;
-        const b = buckets.get(key) || {
-          agent: r.agent,
-          model: r.model,
-          runs: 0,
-          okCount: 0,
-          fpKnown: 0,
-          fpPass: 0,
-          inpSum: 0,
-          cachedSum: 0,
-        };
-        b.runs += 1;
-        if (r.ok) b.okCount += 1;
-        const fpScore = typeof r.firstPassScore === 'number'
-          ? r.firstPassScore
-          : (typeof r.firstPass === 'boolean' ? (r.firstPass ? 1 : 0) : null);
-        if (fpScore !== null) { b.fpKnown += 1; b.fpPass += fpScore; }
-        if (typeof r.inputTokens === 'number' && r.inputTokens > 0) {
-          b.inpSum += r.inputTokens;
-          if (typeof r.cachedTokens === 'number') b.cachedSum += r.cachedTokens;
-        }
-        buckets.set(key, b);
-      }
-      const sorted = [...buckets.values()].sort((a, b) => b.runs - a.runs).slice(0, 6);
-      if (!sorted.length) {
-        node(root, 'div', 'ad-telemetry-empty', copy.empty);
-      } else {
-        const maxModelRuns = Math.max(1, ...sorted.map((b) => b.runs));
-        const chart2Wrap = node(root, 'div', 'ad-chart-wrap');
-        const W2 = 300, rowH = 30, PT2 = 8, PB2 = 8, PL2 = 8, PR2 = 8;
-        const H2 = Math.max(176, PT2 + PB2 + sorted.length * rowH);
-        const barAreaW = W2 - PL2 - PR2;
-        const svg2 = root.ownerDocument.createElementNS(svgNS, 'svg');
-        svg2.setAttribute('viewBox', `0 0 ${W2} ${H2}`);
-        svg2.setAttribute('class', 'ad-telemetry-svg');
-
-        chart2Wrap.append(svg2);
-        const tipCard = node(chart2Wrap, 'div', 'ad-telemetry-tooltip-card');
-        tipCard.style.display = 'none';
-        chart2Wrap.addEventListener('mouseleave', () => { tipCard.style.display = 'none'; });
-
-        sorted.forEach((b, idx) => {
-          const y0 = PT2 + idx * rowH;
-          const fpPct = b.fpKnown ? `${Math.round((b.fpPass / b.fpKnown) * 100)}%` : '—';
-          const cachePct = b.inpSum > 0 ? `${Math.round((b.cachedSum / b.inpSum) * 100)}%` : '—';
-          const okPct = b.runs > 0 ? `${Math.round((b.okCount / b.runs) * 100)}%` : '—';
-          const labelText = `${b.agent} · ${b.model}`;
-          const statText = format(copy.statRuns, { n: b.runs, v: fpPct });
-
-          const rowG = addSvg(svg2, 'g', { class: 'ad-svg-hbar-row' });
-          addSvg(rowG, 'rect', { x: 2, y: y0, width: W2 - 4, height: rowH - 2, rx: 4, class: 'ad-svg-hbar-bg' });
-          addSvg(rowG, 'text', { x: PL2, y: y0 + 12, class: 'ad-svg-hbar-label' }, labelText.length > 24 ? labelText.slice(0, 23) + '…' : labelText);
-          addSvg(rowG, 'text', { x: W2 - PR2, y: y0 + 12, class: 'ad-svg-hbar-stat', 'text-anchor': 'end' }, statText);
-          addSvg(rowG, 'rect', { x: PL2, y: y0 + 17, width: barAreaW, height: 7, rx: 3.5, class: 'ad-svg-hbar-track' });
-
-          const callW = Math.max(4, (b.runs / maxModelRuns) * barAreaW);
-          addSvg(rowG, 'rect', { x: PL2, y: y0 + 17, width: callW.toFixed(1), height: 7, rx: 3.5, class: 'ad-svg-hbar-calls' });
-          if (b.fpKnown > 0 && b.fpPass > 0) {
-            const fpW = Math.max(2, (b.fpPass / b.fpKnown) * callW);
-            addSvg(rowG, 'rect', { x: PL2, y: y0 + 19.5, width: fpW.toFixed(1), height: 2, rx: 1, class: 'ad-svg-hbar-rate' });
-          }
-
-          const hit = addSvg(rowG, 'rect', { x: 0, y: y0, width: W2, height: rowH, fill: 'transparent', class: 'ad-svg-hit' });
-          hit.addEventListener('mouseenter', () => {
-            tipCard.empty();
-            node(tipCard, 'div', 'ad-tip-title', labelText);
-            const grid = node(tipCard, 'div', 'ad-tip-grid');
-            for (const [k, v] of [
-              [copy.tipCalls, format(copy.tipCallsValue, { n: b.runs })],
-              [copy.tipFirstPass, fpPct],
-              [copy.tipCache, cachePct],
-              [copy.tipSuccess, okPct],
-            ]) {
-              const cell = node(grid, 'div', 'ad-tip-cell');
-              node(cell, 'span', 'ad-tip-k', k);
-              node(cell, 'span', 'ad-tip-v', v);
-            }
-            tipCard.style.display = 'block';
-            const wrapH = chart2Wrap.clientHeight || 150;
-            const rowTopPx = (y0 / H2) * wrapH;
-            const rowBottomPx = ((y0 + rowH) / H2) * wrapH;
-            const cardH = tipCard.offsetHeight || 56;
-            const top = rowTopPx > cardH + 6 ? rowTopPx - cardH - 4 : Math.min(wrapH - cardH - 2, rowBottomPx + 4);
-            tipCard.style.top = `${Math.max(2, top)}px`;
-          });
-        });
-      }
-    }
-  }
-  async onClose() {
-    this.unsub?.();
-  }
-}
-
 module.exports = class DeckOffice extends Plugin {
   async onload() {
     if (!(this.app.vault.adapter instanceof FileSystemAdapter)) return;
@@ -1174,6 +848,22 @@ module.exports = class DeckOffice extends Plugin {
     );
     const localRequire = require('node:module').createRequire(path.join(this.dir, 'main.js'));
     this.art = localRequire('./office-canvas.js');
+    const { createWorkbenchChild } = localRequire('./workbench.js');
+    this.telemetry = localRequire('./telemetry-view.js');
+    const WorkbenchChild = createWorkbenchChild(MarkdownRenderChild, setIcon, Notice);
+    const TelemetryView = this.telemetry.createTelemetryView(ItemView, Menu);
+    this.graphLayout = localRequire('./graph-layout.js');
+    this.graphViewMod = localRequire('./graph-view.js');
+    this.GraphViewClass = this.graphViewMod.createGraphViewClass({
+      ItemView,
+      TFile,
+      Notice,
+      setIcon,
+      layoutEngine: this.graphLayout
+    });
+    const localGraph = localRequire('./local-graph-view.js');
+    const LocalGraphView = localGraph.createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEngine: this.graphLayout });
+    this.UI = UI;
     try {
       this.atlas = this.art.loadAtlas(window, fs.readFileSync(path.join(this.dir, 'assets', 'actors.png')));
       this.atlas.ready.catch(() => new Notice(ui(this.lang).atlasError));
@@ -1181,7 +871,17 @@ module.exports = class DeckOffice extends Plugin {
       console.warn('[Agent 办公室]', e.message);
     }
     this.root = root;
+    this.workbenchLinks = [
+      ['map', '.agentdeck/state/context/MAP.md'],
+      ['workflow', '.agentdeck/AGENTDECK-WORKFLOW.md'],
+    ].flatMap(([key, relative]) => {
+      const target = path.join(root, relative);
+      return fs.existsSync(target) ? [{ key, href: pathToFileURL(target).href }] : [];
+    });
     this.lang = detectVaultLang(root);
+    if (this.lang === 'zh' && fs.statSync(path.join(root, 'Other Tasks'), { throwIfNoEntry: false })?.isDirectory()) {
+      this.inboxTitle = 'Other Tasks';
+    }
     this.listeners = new Set();
     this.workers = new Set();
     this.tailSeq = 0;
@@ -1198,12 +898,23 @@ module.exports = class DeckOffice extends Plugin {
     this.settings = (await this.loadData()) || {};
     this.dead = false;
     this.hadView = false;
-    this.registerView(TELEMETRY_TREND_TYPE, (leaf) => new TelemetryView(leaf, this, 'trend'));
-    this.registerView(TELEMETRY_MODEL_TYPE, (leaf) => new TelemetryView(leaf, this, 'models'));
+    for (const type of [this.telemetry.TYPE, ...this.telemetry.LEGACY_TYPES]) {
+      this.registerView(type, (leaf) => new TelemetryView(leaf, this, type));
+    }
+    this.registerMarkdownCodeBlockProcessor('ad-workbench', (_source, el, context) => {
+      context.addChild(new WorkbenchChild(el, this, context.sourcePath));
+    });
+    this.registerView(AGENTDECK_GRAPH_TYPE, (leaf) => new this.GraphViewClass(leaf, this));
+    this.registerView(localGraph.AGENTDECK_LOCAL_GRAPH_TYPE, (leaf) => new LocalGraphView(leaf, this));
     this.registerView(TYPE, (leaf) => new OfficeView(leaf, this));
     this.addCommand({ id: 'open-office', name: ui(this.lang).openOffice, callback: () => this.open() });
-    this.addCommand({ id: 'open-telemetry', name: ui(this.lang).openTrend, callback: () => this.openTelemetry(true, 'trend') });
-    this.addCommand({ id: 'open-telemetry-models', name: ui(this.lang).openModels, callback: () => this.openTelemetry(true, 'models') });
+    this.addCommand({ id: 'open-agentdeck-graph', name: ui(this.lang).openGraph, callback: () => this.openAgentDeckGraph() });
+    this.addCommand({
+      id: 'open-agentdeck-local-graph', name: ui(this.lang).localGraph.command,
+      callback: () => this.openLocalGraph(localGraph.AGENTDECK_LOCAL_GRAPH_TYPE)
+    });
+    this.addCommand({ id: 'open-telemetry', name: (this.telemetry.COPY[this.lang] || this.telemetry.COPY.zh).open,
+      callback: () => this.openTelemetry(true) });
     this.addCommand({
       id: 'zoom-office',
       name: ui(this.lang).zoomOfficeCommand,
@@ -1217,14 +928,25 @@ module.exports = class DeckOffice extends Plugin {
       this.quitting = true;
     });
     this.registerEvent(this.app.workspace.on('layout-change', () => this.layoutChanged()));
+    this.registerEvent(this.app.workspace.on('file-open', () => this.scheduleNativeGraphSync(180)));
+    this.registerEvent(this.app.workspace.on('active-leaf-change', (leaf) => {
+      this.scheduleNativeGraphSync(180);
+      const file = leaf?.view?.file;
+      if (file instanceof TFile && file.extension === 'md') {
+        for (const local of this.app.workspace.getLeavesOfType(localGraph.AGENTDECK_LOCAL_GRAPH_TYPE)) {
+          local.view.setSource?.(file);
+        }
+      }
+    }));
     this.registerStatusBadgeObserver();
     this.app.workspace.onLayoutReady(async () => {
       if (!this.dead) filterSwitcher(this);
       if (!this.dead) this.syncStatusBadgeAttributes();
+      if (!this.dead) this.scheduleNativeGraphSync(150);
       if (this.dead) return;
       const existingOffice = this.leaves();
-      const existingTelemetry = this.app.workspace.getLeavesOfType(TELEMETRY_TREND_TYPE).length ||
-        this.app.workspace.getLeavesOfType(TELEMETRY_MODEL_TYPE).length;
+      const existingTelemetry = [this.telemetry.TYPE, ...this.telemetry.LEGACY_TYPES]
+        .some((type) => this.app.workspace.getLeavesOfType(type).length);
       let settingsChanged = false;
       if (existingOffice.length) {
         this.hadView = true;
@@ -1239,10 +961,10 @@ module.exports = class DeckOffice extends Plugin {
       }
       if (settingsChanged) await this.saveData(this.settings);
       if (!this.settings.officeInitialized && !this.settings.manuallyClosed && !existingOffice.length) {
-        this.open({ reveal: false });
+        await this.open({ restore: true, reveal: false });
       }
-      if (!this.settings.telemetryInitialized && !existingTelemetry) {
-        this.openTelemetry(false);
+      if (existingTelemetry) {
+        await this.openTelemetry(false);
       }
     });
   }
@@ -1300,72 +1022,356 @@ module.exports = class DeckOffice extends Plugin {
       observer.disconnect();
     });
   }
-  async openTelemetry(reveal = true, focusMode = 'trend') {
+  async openTelemetry(reveal = true) {
+    if (!this.telemetryOpening) {
+      this.telemetryOpening = Promise.resolve().then(() => this.ensureTelemetryLeaf(reveal)).finally(() => {
+        this.telemetryOpening = null;
+      });
+    }
+    const leaf = await this.telemetryOpening;
+    if (leaf && reveal) {
+      const ws = this.app.workspace;
+      await ws.revealLeaf(leaf);
+      ws.setActiveLeaf(leaf, { focus: true });
+    }
+    return leaf;
+  }
+  async ensureTelemetryLeaf(reveal) {
     const ws = this.app.workspace;
-    for (const old of ws.getLeavesOfType(TELEMETRY_LEGACY_TYPE)) {
-      old.detach();
+    const { TYPE, LEGACY_TYPES } = this.telemetry;
+    const canonical = ws.getLeavesOfType(TYPE);
+    const legacy = LEGACY_TYPES.flatMap((type) => ws.getLeavesOfType(type));
+    const active = ws.getMostRecentLeaf?.();
+    const selected = legacy.find((candidate) =>
+      candidate.parent?.children?.[candidate.parent.currentTab ?? 0] === candidate);
+    let leaf = canonical[0] || (legacy.includes(active) ? active : selected || legacy[0]);
+    if (leaf && !canonical.includes(leaf)) {
+      await leaf.setViewState({ ...leaf.getViewState(), type: TYPE, active: leaf === active });
     }
-    let trendLeaf = ws.getLeavesOfType(TELEMETRY_TREND_TYPE)[0];
-    let modelLeaf = ws.getLeavesOfType(TELEMETRY_MODEL_TYPE)[0];
-    if (!reveal) {
-      if (trendLeaf || modelLeaf) return trendLeaf || modelLeaf;
-      if (this.settings.telemetryInitialized) return null;
-    }
-    let createdSplit = false;
-    if (!trendLeaf) {
-      if (modelLeaf?.parent && typeof ws.createLeafInParent === 'function') {
-        trendLeaf = ws.createLeafInParent(modelLeaf.parent, 0);
-      } else {
-        const rightChildren = ws.rightSplit?.children || [];
-        const anchor = rightChildren.at(-1)?.children?.[0];
-        if (anchor && typeof ws.createLeafBySplit === 'function') {
-          trendLeaf = ws.createLeafBySplit(anchor, 'horizontal', false);
-        } else {
-          trendLeaf = ws.getRightLeaf(true) || ws.getRightLeaf(false);
-        }
-        createdSplit = Boolean(trendLeaf);
-      }
-      if (trendLeaf) {
-        await trendLeaf.setViewState({ type: TELEMETRY_TREND_TYPE, active: reveal && focusMode === 'trend' });
-        trendLeaf.setPinned?.(true);
+    if (!leaf && (reveal || !this.settings.telemetryInitialized)) {
+      const office = this.leaves()[0];
+      leaf = office?.parent && typeof ws.createLeafInParent === 'function'
+        ? ws.createLeafInParent(office.parent, -1)
+        : ws.getLeftLeaf(false);
+      if (leaf) {
+        await leaf.setViewState({ type: TYPE, active: reveal });
+        leaf.setPinned?.(true);
+        if (!reveal && active) ws.setActiveLeaf(active, { focus: false });
       }
     }
-    if (!modelLeaf && trendLeaf) {
-      if (trendLeaf.parent && typeof ws.createLeafInParent === 'function') {
-        modelLeaf = ws.createLeafInParent(trendLeaf.parent, -1);
-      } else {
-        modelLeaf = ws.getRightLeaf(false);
-      }
-      if (modelLeaf) {
-        await modelLeaf.setViewState({ type: TELEMETRY_MODEL_TYPE, active: reveal && focusMode === 'models' });
-        modelLeaf.setPinned?.(true);
-      }
+    if (!leaf) return null;
+    for (const duplicate of [...canonical, ...legacy]) {
+      if (duplicate !== leaf) duplicate.detach();
     }
-    if ((trendLeaf || modelLeaf) && !this.settings.telemetryInitialized) {
+    if (selected === leaf) leaf.parent?.selectTab?.(leaf);
+    if (legacy.length || canonical.length > 1) ws.requestSaveLayout?.();
+    if (!this.settings.telemetryInitialized) {
       this.settings.telemetryInitialized = true;
       await this.saveData(this.settings);
     }
-    if (createdSplit) {
-      const anchorLeaf = trendLeaf || modelLeaf;
-      const parentSplit = anchorLeaf?.parent?.parent;
-      const sibs = parentSplit?.children;
-      if (Array.isArray(sibs) && sibs.length >= 2) {
-        const upper = sibs[0];
-        const lower = anchorLeaf.parent;
-        if (upper && lower && upper !== lower) {
-          upper.setDimension?.(62);
-          lower.setDimension?.(38);
-          ws.requestSaveLayout?.();
-        }
+    return leaf;
+  }
+  async openGraphLeaf() {
+    const ws = this.app.workspace;
+    let leaf = ws.getLeavesOfType(AGENTDECK_GRAPH_TYPE)[0];
+    if (!leaf) {
+      const home = this.documentLeaf();
+      if (home) ws.setActiveLeaf(home, { focus: false });
+      leaf = ws.getLeaf('tab');
+      if (leaf) await leaf.setViewState({ type: AGENTDECK_GRAPH_TYPE, active: true });
+    }
+    if (leaf) {
+      await ws.revealLeaf(leaf);
+      ws.setActiveLeaf(leaf, { focus: true });
+    }
+    return leaf;
+  }
+  async openAgentDeckGraph({ project, focusId } = {}) {
+    this.openingAgentDeckGraph ||= this.openGraphLeaf().finally(() => { this.openingAgentDeckGraph = null; });
+    const leaf = await this.openingAgentDeckGraph;
+    if (project || focusId) leaf?.view?.focusNode?.(focusId, project);
+    return leaf;
+  }
+  async openLocalGraph(type) {
+    const ws = this.app.workspace;
+    if (this.openingLocalGraph) return this.openingLocalGraph;
+    this.openingLocalGraph = (async () => {
+      const file = ws.getActiveFile();
+      let leaf = ws.getLeavesOfType(type)[0];
+      if (!leaf) {
+        const anchor = ws.getRightLeaf(false);
+        leaf = anchor?.parent && ws.createLeafInParent
+          ? ws.createLeafInParent(anchor.parent, -1) : ws.getRightLeaf(true);
+        if (leaf) await leaf.setViewState({ type, active: false });
+      }
+      if (!leaf) return null;
+      leaf.view.setSource?.(file);
+      await ws.revealLeaf(leaf);
+      return leaf;
+    })();
+    try {
+      return await this.openingLocalGraph;
+    } finally {
+      this.openingLocalGraph = null;
+    }
+  }
+  readGraphPreset() {
+    try {
+      const presetPath = path.join(this.root, '.agentdeck', 'state', 'graph-preset.json');
+      if (!fs.existsSync(presetPath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(presetPath, 'utf8').replace(/^\uFEFF/, ''));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  scheduleNativeGraphSync(delayMs = 220) {
+    if (this.dead || this.quitting) return;
+    if (this.graphSyncTimer) clearTimeout(this.graphSyncTimer);
+    this.graphSyncTimer = setTimeout(() => {
+      this.graphSyncTimer = null;
+      if (!this.dead && !this.quitting) {
+        this.syncNativeGraphs().catch((err) => console.warn('[AgentDeck Graph]', err));
+      }
+    }, delayMs);
+  }
+  classifyGraphNode(nodeId) {
+    const id = String(nodeId || '');
+    if (id === '工作台.md' || id === 'Dashboard.md') return 'dashboard';
+    if (/^(?:项目|Projects)\/([^/]+)\/\1\.md$/.test(id)) return 'project_hub';
+    try {
+      if (this.app.metadataCache?.getCache?.(id)?.frontmatter?.ad_type === 'project_hub') return 'project_hub';
+    } catch { /* ignore */ }
+    if (/^(?:.*\/)?[a-z]{2,4}-[a-z0-9.]+_.+(?:\.md)?$/i.test(id)) return 'card';
+    return 'other';
+  }
+  formatShortGraphLabel(nodeId, kind, isLocal) {
+    const base = path.posix.basename(String(nodeId || '').replace(/\\/g, '/')).replace(/\.md$/i, '');
+    if (kind === 'dashboard' || kind === 'project_hub') return base;
+    const m = /^([a-z]{2,4}-[a-z0-9.]+)_(.+)$/i.exec(base);
+    if (!m) {
+      const limit = isLocal ? 12 : 9;
+      const chars = [...base];
+      return chars.length > limit ? chars.slice(0, limit).join('') + '…' : base;
+    }
+    const code = m[1];
+    let title = m[2].trim();
+    // Strip redundant leading project/code echo so short labels show the actual topic.
+    const folderMatch = /^(?:项目|Projects)\/([^/]+)\//.exec(String(nodeId || '').replace(/\\/g, '/'));
+    if (folderMatch) {
+      const proj = folderMatch[1];
+      if (title.toLowerCase().startsWith(proj.toLowerCase())) {
+        const rest = title.slice(proj.length).replace(/^[\s:：·\-—_]+/, '');
+        if (rest.length >= 2) title = rest;
       }
     }
-    const targetLeaf = focusMode === 'models' ? (modelLeaf || trendLeaf) : (trendLeaf || modelLeaf);
-    if (targetLeaf && reveal) {
-      if (ws.rightSplit?.collapsed) ws.rightSplit.expand?.();
-      await ws.revealLeaf(targetLeaf);
-      ws.setActiveLeaf(targetLeaf, { focus: true });
+    const shortCodeTail = code.replace(/^[a-z]+-/i, '');
+    if (shortCodeTail && title.toLowerCase().startsWith(shortCodeTail.toLowerCase())) {
+      const rest = title.slice(shortCodeTail.length).replace(/^[\s:：·\-—_]+/, '');
+      if (rest.length >= 2) title = rest;
     }
-    return targetLeaf;
+    const maxChars = isLocal ? 10 : 7;
+    const compact = title.replace(/\s+/g, '');
+    const chars = [...compact];
+    const clipped = chars.length > maxChars ? chars.slice(0, maxChars).join('') + '…' : compact;
+    return clipped ? `${code} ${clipped}` : code;
+  }
+  applyGraphNodeMetadata(renderer, isLocal) {
+    const nodes = renderer?.nodes;
+    if (!Array.isArray(nodes)) return;
+    for (const node of nodes) {
+      if (!node || typeof node.id !== 'string') continue;
+      if (node._adLabelMode !== (isLocal ? 'local' : 'global')) {
+        const kind = this.classifyGraphNode(node.id);
+        const label = this.formatShortGraphLabel(node.id, kind, isLocal);
+        node._adKind = kind;
+        node._adShortLabel = label;
+        node._adLabelMode = isLocal ? 'local' : 'global';
+        if (typeof node.getDisplayText === 'function') {
+          node.getDisplayText = () => node._adShortLabel;
+        }
+      }
+      if (!isLocal) {
+        const targetWeight = node._adKind === 'dashboard' ? 45 : (node._adKind === 'project_hub' ? 20 : 0);
+        if (targetWeight && Number(node.weight || 0) < targetWeight) {
+          node.weight = targetWeight;
+          if (!node._adWeightBoosted) {
+            node._adWeightBoosted = true;
+            try { node.initGraphics?.(); } catch { /* ignore */ }
+          }
+        }
+      }
+      if (node.text && node._adShortLabel && node.text.text !== node._adShortLabel) {
+        node.text.text = node._adShortLabel;
+      }
+    }
+  }
+  patchGraphRenderer(leaf) {
+    const view = leaf?.view;
+    const renderer = view?.renderer;
+    if (!renderer) return;
+    const isLocal = leaf.getViewState?.()?.type === 'localgraph';
+    this.applyGraphNodeMetadata(renderer, isLocal);
+    if (renderer._adGraphPatched) return;
+    renderer._adGraphPatched = true;
+
+    if (typeof renderer.setData === 'function') {
+      const origSetData = renderer.setData.bind(renderer);
+      renderer.setData = (...args) => {
+        const res = origSetData(...args);
+        try {
+          this.applyGraphNodeMetadata(renderer, isLocal);
+        } catch { /* ignore */ }
+        return res;
+      };
+    }
+
+    const ticker = renderer.px?.ticker;
+    if (ticker && typeof ticker.add === 'function') {
+      const onTick = () => {
+        if (this.dead) return;
+        const nodes = renderer.nodes;
+        if (!Array.isArray(nodes)) return;
+        const hovering = Boolean(renderer.hovernode);
+        for (const node of nodes) {
+          if (!node) continue;
+          if (!node._adKind && typeof node.id === 'string') {
+            const kind = this.classifyGraphNode(node.id);
+            node._adKind = kind;
+            node._adShortLabel = this.formatShortGraphLabel(node.id, kind, isLocal);
+            node._adLabelMode = isLocal ? 'local' : 'global';
+            if (typeof node.getDisplayText === 'function') {
+              node.getDisplayText = () => node._adShortLabel;
+            }
+          }
+          if (!isLocal) {
+            const targetWeight = node._adKind === 'dashboard' ? 45 : (node._adKind === 'project_hub' ? 20 : 0);
+            if (targetWeight && Number(node.weight || 0) < targetWeight) {
+              node.weight = targetWeight;
+              if (!node._adWeightBoosted) {
+                node._adWeightBoosted = true;
+                try { node.initGraphics?.(); } catch { /* ignore */ }
+              }
+            }
+          }
+          const txt = node.text;
+          if (!txt) continue;
+          if (node._adShortLabel && txt.text !== node._adShortLabel) {
+            txt.text = node._adShortLabel;
+          }
+          if (!hovering) {
+            if (isLocal) {
+              txt.visible = true;
+              if (txt.alpha < 0.92) txt.alpha = 0.92;
+            } else if (node._adKind === 'dashboard' || node._adKind === 'project_hub') {
+              txt.visible = true;
+              if (txt.alpha < 0.96) txt.alpha = 0.96;
+            }
+          }
+        }
+      };
+      // Priority -10 runs after Obsidian's default (0) tick and before Pixi's LOW (-25) render pass.
+      ticker.add(onTick, undefined, -10);
+      try { renderer.changed?.(); } catch { /* ignore */ }
+      this.graphTickerCleanups ||= [];
+      this.graphTickerCleanups.push(() => {
+        try { ticker.remove(onTick); } catch { /* ignore */ }
+      });
+    }
+  }
+  async syncNativeGraphs() {
+    if (this.syncingGraphs) return;
+    const preset = this.readGraphPreset();
+    if (!preset?.global && !preset?.local) return;
+    this.syncingGraphs = true;
+    try {
+      let settingsChanged = false;
+      const presetVersion = Number(preset.version || 1);
+
+      // 1. Sync Obsidian's native Global Graph plugin in-process so Obsidian's
+      //    memory flush never overwrites AgentDeck's preset with stale empty defaults.
+      if (preset.global) {
+        const graphPlugin = this.app.internalPlugins?.getPluginById?.('graph');
+        const instance = graphPlugin?.enabled ? graphPlugin.instance : null;
+        if (instance) {
+          const current = instance.options || {};
+          const emptyColors = !Array.isArray(current.colorGroups) || current.colorGroups.length === 0;
+          const versionChanged = Number(this.settings.appliedGraphPresetVersion || 0) !== presetVersion;
+          const hashChanged = Boolean(preset.hash && this.settings.appliedGraphPresetHash !== preset.hash);
+          if (emptyColors || versionChanged || hashChanged) {
+            const nextGlobal = emptyColors || versionChanged
+              ? { ...current, ...preset.global }
+              : { ...current, colorGroups: preset.global.colorGroups };
+            instance.options = nextGlobal;
+            if (typeof instance.saveOptions === 'function') instance.saveOptions();
+            for (const leaf of this.app.workspace.getLeavesOfType('graph')) {
+              try {
+                const view = leaf.view;
+                if (view?.dataEngine && typeof view.dataEngine.setOptions === 'function') {
+                  view.dataEngine.setOptions(nextGlobal);
+                } else if (typeof leaf.rebuildView === 'function') {
+                  await leaf.rebuildView();
+                }
+              } catch { /* ignore transient view state */ }
+            }
+            if (preset.hash) {
+              this.settings.appliedGraphPresetHash = preset.hash;
+              this.settings.appliedGraphPresetVersion = presetVersion;
+              settingsChanged = true;
+            }
+          }
+        }
+        for (const leaf of this.app.workspace.getLeavesOfType('graph')) {
+          try { this.patchGraphRenderer(leaf); } catch { /* ignore */ }
+        }
+      }
+
+      // 2. Sync Obsidian's native Local Graph leaves (1-hop corner-friendly preset + status colors)
+      //    without touching leaves whose preset version & hash were already applied.
+      if (preset.local) {
+        const leaves = this.app.workspace.getLeavesOfType('localgraph');
+        const syncedLeaves = (this.settings.appliedLocalGraphLeaves && typeof this.settings.appliedLocalGraphLeaves === 'object')
+          ? { ...this.settings.appliedLocalGraphLeaves }
+          : {};
+        const activeIds = new Set(leaves.map((l) => l.id).filter(Boolean));
+        for (const id of Object.keys(syncedLeaves)) {
+          if (!activeIds.has(id)) delete syncedLeaves[id];
+        }
+        const localToken = `${presetVersion}:${preset.hash || ''}`;
+        for (const leaf of leaves) {
+          const vs = leaf.getViewState?.();
+          if (!vs || vs.type !== 'localgraph') continue;
+          const opts = vs.state?.options || {};
+          const emptyColors = !Array.isArray(opts.colorGroups) || opts.colorGroups.length === 0;
+          const knownToken = leaf.id ? String(syncedLeaves[leaf.id] || '') : '';
+          const knownVersion = Number(knownToken.split(':')[0] || 0);
+          const versionChanged = knownVersion !== presetVersion;
+          const tokenChanged = Boolean(preset.hash && knownToken !== localToken);
+          if (emptyColors || versionChanged || tokenChanged) {
+            const nextLocal = emptyColors || versionChanged || !knownToken
+              ? { ...opts, ...preset.local }
+              : { ...opts, colorGroups: preset.local.colorGroups };
+            try {
+              await leaf.setViewState({
+                ...vs,
+                active: this.app.workspace.activeLeaf === leaf,
+                state: { ...(vs.state || {}), options: nextLocal }
+              });
+              if (leaf.id && preset.hash) {
+                syncedLeaves[leaf.id] = localToken;
+                settingsChanged = true;
+              }
+            } catch { /* ignore transient view state */ }
+          }
+          try { this.patchGraphRenderer(leaf); } catch { /* ignore */ }
+        }
+        if (settingsChanged) this.settings.appliedLocalGraphLeaves = syncedLeaves;
+      }
+
+      if (settingsChanged) await this.saveData(this.settings);
+    } finally {
+      this.syncingGraphs = false;
+    }
   }
   leaves() {
     return this.app.workspace.getLeavesOfType(TYPE);
@@ -1387,10 +1393,15 @@ module.exports = class DeckOffice extends Plugin {
   isDocked(leaf) {
     const { leftSplit } = this.app.workspace;
     const group = leaf?.parent;
-    return group?.parent === leftSplit && leftSplit.children.at(-1) === group && group.children.length === 1;
+    return group?.parent === leftSplit && leftSplit.children.at(-1) === group;
   }
   layoutChanged() {
     if (this.dead || this.quitting || this.opening) return;
+    this.scheduleNativeGraphSync(260);
+    if (!this.telemetryOpening && this.telemetry.LEGACY_TYPES.some(
+      (type) => this.app.workspace.getLeavesOfType(type).length)) {
+      this.openTelemetry(false).catch((error) => console.warn('[AgentDeck Telemetry]', error));
+    }
     const list = this.leaves();
     if (list.length) {
       this.hadView = true;
@@ -1425,59 +1436,122 @@ module.exports = class DeckOffice extends Plugin {
       });
     return this.opening;
   }
+  async restoreRecommendedLayout(reveal) {
+    const ws = this.app.workspace;
+    const layout = ws.getLayout();
+    const newId = () => require('node:crypto').randomBytes(8).toString('hex');
+    const tab = (state, properties = {}) => ({ id: newId(), type: 'leaf', state, ...properties });
+    const group = (children, dimension) => ({ id: newId(), type: 'tabs', children, currentTab: 0, dimension });
+    const sidebarTypes = new Set(['file-explorer', TYPE, LOCAL_GRAPH_TYPE, this.telemetry.TYPE, ...this.telemetry.LEGACY_TYPES]);
+    const saved = new Map();
+    const removeManaged = (node) => {
+      if (node.type === 'leaf') {
+        const type = node.state.type;
+        if (!sidebarTypes.has(type)) return true;
+        if (!saved.has(type)) saved.set(type, node);
+        return false;
+      }
+      const activeId = node.children?.[node.currentTab ?? 0]?.id;
+      node.children = (node.children ?? []).filter(removeManaged);
+      if (node.type === 'tabs') node.currentTab = Math.max(0, node.children.findIndex(child => child.id === activeId));
+      return node.children.length > 0;
+    };
+    for (const split of [layout.left, layout.main, layout.right]) {
+      split.children = (split.children ?? []).filter(removeManaged);
+    }
+    const leftOther = layout.left.children.flatMap(function leaves(node) {
+      return node.type === 'leaf' ? [node] : node.children.flatMap(leaves);
+    }).filter(leaf => leaf.state?.type !== 'empty');
+    const leafFor = (type, ...alternates) => {
+      const leaf = [type, ...alternates].map(key => saved.get(key)).find(Boolean) || tab({ type, state: {} });
+      if (leaf.state.type !== type) leaf.state = { type, state: {} };
+      return leaf;
+    };
+    const explorer = leafFor('file-explorer');
+    const office = leafFor(TYPE);
+    const local = leafFor(LOCAL_GRAPH_TYPE);
+    const telemetry = leafFor(this.telemetry.TYPE, ...this.telemetry.LEGACY_TYPES);
+    const copy = ui(this.lang);
+    Object.assign(office.state, { icon: 'armchair', title: copy.officeTitle });
+    Object.assign(local.state, { icon: 'network', title: copy.localGraph.title });
+    Object.assign(telemetry.state, { icon: 'chart-no-axes-combined', title: this.telemetry.COPY[this.lang].title });
+    layout.left.children = [group([explorer, ...leftOther], 52), group([office, local, telemetry], 48)];
+    layout.left.width = 344;
+    layout.left.collapsed = false;
+    layout.right.collapsed = true;
+
+    const preferred = this.lang === 'en' ? ['Dashboard.md', '工作台.md'] : ['工作台.md', 'Dashboard.md'];
+    const path = preferred.find(file => this.app.vault.getAbstractFileByPath(file) instanceof TFile);
+    if (path) {
+      const tabs = [];
+      const collectTabs = (node) => {
+        if (node.type === 'tabs') tabs.push(node);
+        else node.children?.forEach(collectTabs);
+      };
+      collectTabs(layout.main);
+      let dashboardGroup = tabs.find(item => item.children.some(child => child.state?.state?.file === path));
+      let dashboard = dashboardGroup?.children.find(child => child.state?.state?.file === path);
+      if (!dashboard) {
+        dashboard = tab({ type: 'markdown', state: { file: path, mode: 'preview' } });
+        dashboardGroup = tabs[0];
+        if (!dashboardGroup) {
+          dashboardGroup = group([]);
+          layout.main.children.push(dashboardGroup);
+        }
+        const replaceEmpty = dashboardGroup.children.length === 1 && dashboardGroup.children[0].state.type === 'empty';
+        if (replaceEmpty) dashboardGroup.children[0] = dashboard;
+        else dashboardGroup.children.unshift(dashboard);
+      }
+      dashboard.pinned = true;
+      dashboard.state.pinned = true;
+      dashboardGroup.currentTab = dashboardGroup.children.indexOf(dashboard);
+      layout.active = dashboard.id;
+    } else {
+      layout.active = office.id;
+    }
+
+    await ws.changeLayout(layout);
+    const leaf = this.leaves().find(candidate => candidate.id === office.id);
+    if (!leaf) throw new Error(ui(this.lang).layoutMissing);
+    const focusFile = this.app.workspace.getActiveFile();
+    for (const graph of ws.getLeavesOfType(LOCAL_GRAPH_TYPE)) graph.view.setSource?.(focusFile);
+    if (reveal) await ws.revealLeaf(leaf);
+    this.settings.officeInitialized = true;
+    this.settings.telemetryInitialized = true;
+    this.settings.manuallyClosed = false;
+    this.hadView = true;
+    await this.saveData(this.settings);
+    ws.requestSaveLayout?.();
+    return leaf;
+  }
   async place({ restore = false, reveal = true }) {
     clearTimeout(this.closeTimer);
     this.closeTimer = null;
+    if (restore || !this.settings.officeInitialized) return this.restoreRecommendedLayout(reveal);
     const ws = this.app.workspace;
     const old = this.leaves();
-    const wasCollapsed = ws.leftSplit.collapsed;
-    const prior = ws.activeLeaf;
-    const applyDefaultLayout = restore || !this.settings.officeInitialized;
-    let leaf = restore ? old.find(candidate => this.isDocked(candidate)) : (old.find(candidate => this.isDocked(candidate)) || old[0]);
-    const created = !leaf;
+    let leaf = old.find(candidate => this.isDocked(candidate)) || old[0];
     if (!leaf) {
-      leaf = ws.getLeftLeaf(true);
-      if (!this.isDocked(leaf)) {
-        leaf?.detach();
-        const anchor = ws.leftSplit.children.at(-1)?.children?.[0];
-        if (anchor) leaf = ws.createLeafBySplit(anchor, 'horizontal', false);
-      }
-      if (!this.isDocked(leaf)) {
-        leaf?.detach();
-        throw new Error(ui(this.lang).dockFailed);
-      }
+      const local = ws.getLeavesOfType(LOCAL_GRAPH_TYPE).find(candidate => this.isDocked(candidate));
+      const telemetry = ws.getLeavesOfType(this.telemetry.TYPE).find(candidate => this.isDocked(candidate));
+      const anchor = local || telemetry;
+      leaf = anchor && ws.createLeafInParent ? ws.createLeafInParent(anchor.parent, 0) : ws.getLeftLeaf(true);
+      if (!leaf) throw new Error(ui(this.lang).dockFailed);
       try {
-        await leaf.setViewState({ type:TYPE, state:old[0]?.getViewState().state || {}, active:false });
+        await leaf.setViewState({ type: TYPE, active: false });
+        leaf.setPinned?.(true);
       } catch (error) {
         leaf.detach();
         throw error;
       }
-      leaf.setPinned(true);
     }
     for (const duplicate of old) if (duplicate !== leaf) duplicate.detach();
-    const focusLeaf = old.includes(prior) && prior !== leaf ? this.documentLeaf() : prior;
-    if (applyDefaultLayout && (created || restore)) {
-      const layout = ws.getLayout();
-      layout.left.width = 360;
-      layout.left.collapsed = reveal ? false : wasCollapsed;
-      if (layout.left.children.length === 2) {
-        layout.left.children[0].dimension = 55;
-        layout.left.children[1].dimension = 45;
-      }
-      if (focusLeaf) layout.active = focusLeaf.id;
-      await ws.changeLayout(layout);
-      leaf = this.leaves().find(candidate => this.isDocked(candidate)) || this.leaves()[0];
-    }
-    if (!leaf) throw new Error(ui(this.lang).layoutMissing);
     if (reveal) {
       await ws.revealLeaf(leaf);
       ws.setActiveLeaf(leaf, { focus: true });
-    } else if (wasCollapsed && !ws.leftSplit.collapsed) {
-      ws.leftSplit.collapse();
     }
-    this.settings.officeInitialized = true;
     await this.rememberClosed(false);
-    ws.requestSaveLayout();
+    ws.requestSaveLayout?.();
     this.hadView = true;
     return leaf;
   }
@@ -1598,6 +1672,9 @@ module.exports = class DeckOffice extends Plugin {
   onunload() {
     this.dead = true;
     clearTimeout(this.closeTimer);
+    clearTimeout(this.graphSyncTimer);
+    for (const cleanup of this.graphTickerCleanups || []) cleanup();
+    this.graphTickerCleanups = [];
     this.listeners?.clear();
     this.stopWorker();
     for (const w of this.workers || []) this.disposeWorker(w);
